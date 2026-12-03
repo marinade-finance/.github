@@ -121,18 +121,17 @@ on:
     outputs:
       built-hash:
         description: Executable hash of the build.
-        value: ${{ jobs.build.outputs.built-hash }}
+        value: ${{ jobs.plan.outputs.built-hash }}
       upgrade-needed:
         description: '"true" when the build differs from the deployed program.'
-        value: ${{ jobs.build.outputs.upgrade-needed }}
+        value: ${{ jobs.plan.outputs.upgrade-needed }}
 
 jobs:
+  # build (verifiable build) and idl (anchor idl build) compile the program for different targets with
+  # different toolchains, so they share nothing and run in parallel; plan joins them.
   build:
     runs-on: ubuntu-24.04
     timeout-minutes: 90
-    outputs:
-      built-hash: ${{ steps.plan.outputs.built-hash }}
-      upgrade-needed: ${{ steps.plan.outputs.upgrade-needed }}
     env:
       PROGRAM_ID: ${{ inputs.program-id }}
       GOVERNANCE: ${{ inputs.governance }}
@@ -140,7 +139,6 @@ jobs:
       REFUND_TO: ${{ inputs.refund-to }}
       DRY_RUN: ${{ inputs.dry-run }}
       RPC_URL: ${{ inputs.rpc-url }}
-      CU_PRICE: ${{ inputs.compute-unit-price }}
     steps:
       - name: Check inputs
         shell: bash
@@ -162,7 +160,7 @@ jobs:
             echo "::error::refund-to must not be the proposer: the end-of-run sweep would return nothing"; exit 1
           fi
 
-      # Both build images, the SBF build and anchor's host build do not fit the runner's free disk.
+      # A build image and its target directory do not fit the runner's default free disk.
       - name: Free disk space
         shell: bash
         run: |
@@ -199,19 +197,12 @@ jobs:
             --idl "$IDL" --anchor-image "$ANCHOR_IMAGE" --idl-rust-toolchain "$IDL_RUST_TOOLCHAIN" \
             --idl-committed "$IDL_COMMITTED"
 
-      - name: Pull build images
+      - name: Pull the verifiable build image
         shell: bash
         env:
-          BASE_IMAGE: ${{ steps.settings.outputs.base-image }}
-          ANCHOR_IMAGE: ${{ steps.settings.outputs.anchor-image }}
+          IMAGE: ${{ steps.settings.outputs.base-image }}
         run: |
-          set -euo pipefail
-          for image in "$BASE_IMAGE" ${ANCHOR_IMAGE:+"$ANCHOR_IMAGE"}; do
-            if ! docker pull "$image"; then
-              echo "::error::Cannot pull '$image': set base-image / anchor-image to a published tag"
-              exit 1
-            fi
-          done
+          docker pull "$IMAGE" || { echo "::error::Cannot pull '$IMAGE': set base-image to a published tag"; exit 1; }
 
       - uses: dtolnay/rust-toolchain@3c5f7ea28cd621ae0bf5283f0e981fb97b8a7af9 # master
         with:
@@ -236,20 +227,10 @@ jobs:
         env:
           PB: ${{ steps.tools.outputs.script }}
           LIBRARY_NAME: ${{ steps.settings.outputs.library-name }}
-          BASE_IMAGE: ${{ steps.settings.outputs.base-image }}
         run: |
           set -euo pipefail
           python3 -I "$PB" build --workspace source --settings pb/settings.json
           cp "source/target/deploy/$LIBRARY_NAME.so" pb/program.so
-          sudo rm -rf source/target
-          docker rmi -f "$BASE_IMAGE" > /dev/null
-          df -h /
-
-      - name: IDL
-        shell: bash
-        env:
-          PB: ${{ steps.tools.outputs.script }}
-        run: python3 -I "$PB" idl --workspace source --settings pb/settings.json --program "$PROGRAM_ID" --out pb/idl.json
 
       - name: What is deployed
         shell: bash
@@ -257,13 +238,112 @@ jobs:
           PB: ${{ steps.tools.outputs.script }}
         run: python3 -I "$PB" onchain --rpc "$RPC_URL" --program "$PROGRAM_ID" --governance "$GOVERNANCE" --out pb/onchain.json
 
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: program-buffer-program
+          path: pb/
+          if-no-files-found: error
+          retention-days: 1
+
+  idl:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      PROGRAM_ID: ${{ inputs.program-id }}
+      RPC_URL: ${{ inputs.rpc-url }}
+    steps:
+      # A build image and its target directory do not fit the runner's default free disk.
+      - name: Free disk space
+        shell: bash
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h /
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.ref }}
+          path: source
+          persist-credentials: false
+
+      - id: tools
+        uses: $/actions/program-buffer
+
+      - name: Resolve build settings
+        id: settings
+        shell: bash
+        env:
+          PB: ${{ steps.tools.outputs.script }}
+          SETTINGS_FILE: ${{ inputs.settings-file }}
+          LIBRARY_NAME: ${{ inputs.library-name }}
+          BASE_IMAGE: ${{ inputs.base-image }}
+          SOLANA_VERIFY_VERSION: ${{ inputs.solana-verify-version }}
+          CARGO_ARGS: ${{ inputs.cargo-args }}
+          IDL: ${{ inputs.idl }}
+          ANCHOR_IMAGE: ${{ inputs.anchor-image }}
+          IDL_RUST_TOOLCHAIN: ${{ inputs.idl-rust-toolchain }}
+          IDL_COMMITTED: ${{ inputs.idl-committed }}
+        run: |
+          python3 -I "$PB" settings --workspace source --file "$SETTINGS_FILE" --out pb/settings.json \
+            --library-name "$LIBRARY_NAME" --base-image "$BASE_IMAGE" \
+            --solana-verify-version "$SOLANA_VERIFY_VERSION" --cargo-args "$CARGO_ARGS" \
+            --idl "$IDL" --anchor-image "$ANCHOR_IMAGE" --idl-rust-toolchain "$IDL_RUST_TOOLCHAIN" \
+            --idl-committed "$IDL_COMMITTED"
+
+      - name: Pull the anchor image
+        if: steps.settings.outputs.idl == 'anchor'
+        shell: bash
+        env:
+          IMAGE: ${{ steps.settings.outputs.anchor-image }}
+        run: |
+          docker pull "$IMAGE" || { echo "::error::Cannot pull '$IMAGE': set anchor-image to a published tag"; exit 1; }
+
+      - name: IDL
+        shell: bash
+        env:
+          PB: ${{ steps.tools.outputs.script }}
+        run: python3 -I "$PB" idl --workspace source --settings pb/settings.json --program "$PROGRAM_ID" --out pb/idl/idl.json
+
       - name: Compare the IDL
         shell: bash
         env:
           PB: ${{ steps.tools.outputs.script }}
         run: |
           python3 -I "$PB" idl-compare --rpc "$RPC_URL" --workspace source --settings pb/settings.json \
-            --program "$PROGRAM_ID" --idl pb/idl.json --out-dir pb
+            --program "$PROGRAM_ID" --idl pb/idl/idl.json --out-dir pb/idl
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: program-buffer-idl
+          path: pb/idl/
+          if-no-files-found: error
+          retention-days: 1
+
+  plan:
+    needs: [build, idl]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    outputs:
+      built-hash: ${{ steps.plan.outputs.built-hash }}
+      upgrade-needed: ${{ steps.plan.outputs.upgrade-needed }}
+    env:
+      PROPOSER: ${{ inputs.proposer }}
+      REFUND_TO: ${{ inputs.refund-to }}
+      DRY_RUN: ${{ inputs.dry-run }}
+      RPC_URL: ${{ inputs.rpc-url }}
+      CU_PRICE: ${{ inputs.compute-unit-price }}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: program-buffer-program
+          path: pb
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: program-buffer-idl
+          path: pb
+
+      - id: tools
+        uses: $/actions/program-buffer
 
       - name: Funding plan
         id: plan
@@ -295,7 +375,7 @@ jobs:
   # write: buffers written and verified, still the proposer's. handoff (proceed) or refund (stop) follows,
   # each behind its own approval of the environment.
   write:
-    needs: build
+    needs: plan
     if: ${{ !inputs.dry-run }}
     runs-on: ubuntu-24.04
     timeout-minutes: 120
@@ -423,7 +503,7 @@ jobs:
         run: rm -f "$RUNNER_TEMP/proposer.json" "$RUNNER_TEMP/buffer.json" "$RUNNER_TEMP/idl-buffer.json"
 
   handoff:
-    needs: [build, write]
+    needs: [plan, write]
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     environment: ${{ inputs.environment }}
