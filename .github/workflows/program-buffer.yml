@@ -283,6 +283,8 @@ jobs:
           if-no-files-found: error
           retention-days: 90
 
+  # write: buffers written and verified, still the proposer's. handoff (proceed) or refund (stop) follows,
+  # each behind its own approval of the environment.
   write:
     needs: build
     if: ${{ !inputs.dry-run }}
@@ -291,6 +293,9 @@ jobs:
     environment: ${{ inputs.environment }}
     container:
       image: ${{ inputs.cli-image }}
+    outputs:
+      buffer: ${{ steps.buffer.outputs.buffer }}
+      idl-buffer: ${{ steps.idl.outputs.idl-buffer }}
     env:
       RPC_URL: ${{ secrets.PROGRAM_BUFFER_RPC_URL || inputs.rpc-url }}
       PROPOSER: ${{ inputs.proposer }}
@@ -311,34 +316,16 @@ jobs:
 
       - id: tools
         uses: $/actions/program-buffer
-
-      - name: Install the signing dependency
-        shell: bash
-        run: |
-          set -euo pipefail
-          export DEBIAN_FRONTEND=noninteractive
-          apt-get update -qq
-          apt-get install -y -qq --no-install-recommends python3-cryptography > /dev/null
+        with:
+          signing: true
 
       - name: Load the proposer key
         id: key
         shell: bash
         env:
+          PB: ${{ steps.tools.outputs.script }}
           KEYPAIR: ${{ secrets.PROGRAM_BUFFER_KEYPAIR }}
-        run: |
-          set -euo pipefail
-          if [[ -z "$KEYPAIR" ]]; then
-            echo "::error::The PROGRAM_BUFFER_KEYPAIR secret is not set on this job's environment"
-            exit 1
-          fi
-          umask 077
-          printf '%s' "$KEYPAIR" > "$RUNNER_TEMP/proposer.json"
-          actual=$(solana-keygen pubkey "$RUNNER_TEMP/proposer.json")
-          if [[ "$actual" != "$PROPOSER" ]]; then
-            rm -f "$RUNNER_TEMP/proposer.json"
-            echo "::error::PROGRAM_BUFFER_KEYPAIR is $actual, the caller names proposer $PROPOSER"
-            exit 1
-          fi
+        run: python3 -I "$PB" load-key --proposer "$PROPOSER" --out "$RUNNER_TEMP/proposer.json"
 
       - name: Check funding
         shell: bash
@@ -380,6 +367,92 @@ jobs:
           fi
           echo "idl-buffer=$(cat pb/idl-buffer.txt 2>/dev/null || true)" >> "$GITHUB_OUTPUT"
 
+      - name: Review
+        shell: bash
+        env:
+          PB: ${{ steps.tools.outputs.script }}
+          BUFFER: ${{ steps.buffer.outputs.buffer }}
+          IDL_BUFFER: ${{ steps.idl.outputs.idl-buffer }}
+          GOVERNANCE: ${{ inputs.governance }}
+        run: |
+          set -euo pipefail
+          run_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          python3 -I "$PB" proposal --plan pb/plan.json --onchain pb/onchain.json --settings pb/settings.json \
+            --program-buffer "$BUFFER" --idl-buffer "$IDL_BUFFER" --refund-to "$REFUND_TO" \
+            --governance "$GOVERNANCE" --repository "$GITHUB_REPOSITORY" --run-url "$run_url" --out-dir review
+          python3 -I "$PB" report --stage review --idl-compare pb/idl-compare.json \
+            --settings pb/settings.json --plan pb/plan.json \
+            --onchain pb/onchain.json --program-buffer "$BUFFER" --idl-buffer "$IDL_BUFFER" --refund-to "$REFUND_TO" \
+            --repository "$GITHUB_REPOSITORY" --out-dir review --out review/REVIEW.md
+          cp pb/idl.json review/ 2>/dev/null || true
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: program-buffer-review
+          path: review/
+          if-no-files-found: error
+          retention-days: 90
+
+      # On success the balance stays with the proposer: handoff spends it, refund returns it.
+      - name: Close the proposer's buffers
+        if: (failure() || cancelled()) && steps.key.outcome == 'success'
+        shell: bash
+        env:
+          PB: ${{ steps.tools.outputs.script }}
+        run: python3 -I "$PB" close-buffers --rpc "$RPC_URL" --keypair "$RUNNER_TEMP/proposer.json" --refund-to "$REFUND_TO"
+
+      - name: Return the proposer's balance
+        if: (failure() || cancelled()) && steps.key.outcome == 'success'
+        shell: bash
+        env:
+          PB: ${{ steps.tools.outputs.script }}
+        run: python3 -I "$PB" sweep --rpc "$RPC_URL" --keypair "$RUNNER_TEMP/proposer.json" --refund-to "$REFUND_TO"
+
+      - name: Remove the keys
+        if: always()
+        shell: bash
+        run: rm -f "$RUNNER_TEMP/proposer.json" "$RUNNER_TEMP/buffer.json" "$RUNNER_TEMP/idl-buffer.json"
+
+  handoff:
+    needs: [build, write]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    environment: ${{ inputs.environment }}
+    container:
+      image: ${{ inputs.cli-image }}
+    outputs:
+      started: ${{ steps.started.outputs.started }}
+    env:
+      RPC_URL: ${{ secrets.PROGRAM_BUFFER_RPC_URL || inputs.rpc-url }}
+      PROPOSER: ${{ inputs.proposer }}
+      REFUND_TO: ${{ inputs.refund-to }}
+      CU_PRICE: ${{ inputs.compute-unit-price }}
+      BUFFER: ${{ needs.write.outputs.buffer }}
+      IDL_BUFFER: ${{ needs.write.outputs.idl-buffer }}
+    steps:
+      # A rejected approval never starts the job, which is what tells refund to run.
+      - id: started
+        shell: bash
+        run: echo "started=true" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: program-buffer-build
+          path: pb
+
+      - id: tools
+        uses: $/actions/program-buffer
+        with:
+          signing: true
+
+      - name: Load the proposer key
+        id: key
+        shell: bash
+        env:
+          PB: ${{ steps.tools.outputs.script }}
+          KEYPAIR: ${{ secrets.PROGRAM_BUFFER_KEYPAIR }}
+        run: python3 -I "$PB" load-key --proposer "$PROPOSER" --out "$RUNNER_TEMP/proposer.json"
+
       - name: Extend the program data
         shell: bash
         env:
@@ -392,8 +465,6 @@ jobs:
         shell: bash
         env:
           PB: ${{ steps.tools.outputs.script }}
-          BUFFER: ${{ steps.buffer.outputs.buffer }}
-          IDL_BUFFER: ${{ steps.idl.outputs.idl-buffer }}
         run: |
           python3 -I "$PB" handoff --rpc "$RPC_URL" --keypair "$RUNNER_TEMP/proposer.json" --plan pb/plan.json \
             --onchain pb/onchain.json --program-buffer "$BUFFER" --idl-buffer "$IDL_BUFFER" --idl pb/idl.json \
@@ -403,8 +474,6 @@ jobs:
         shell: bash
         env:
           PB: ${{ steps.tools.outputs.script }}
-          BUFFER: ${{ steps.buffer.outputs.buffer }}
-          IDL_BUFFER: ${{ steps.idl.outputs.idl-buffer }}
           GOVERNANCE: ${{ inputs.governance }}
         run: |
           set -euo pipefail
@@ -439,7 +508,50 @@ jobs:
           PB: ${{ steps.tools.outputs.script }}
         run: python3 -I "$PB" sweep --rpc "$RPC_URL" --keypair "$RUNNER_TEMP/proposer.json" --refund-to "$REFUND_TO"
 
-      - name: Remove the keys
+      - name: Remove the key
         if: always()
         shell: bash
-        run: rm -f "$RUNNER_TEMP/proposer.json" "$RUNNER_TEMP/buffer.json" "$RUNNER_TEMP/idl-buffer.json"
+        run: rm -f "$RUNNER_TEMP/proposer.json"
+
+  refund:
+    needs: [write, handoff]
+    if: ${{ always() && needs.write.result == 'success' && needs.handoff.outputs.started != 'true' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    environment: ${{ inputs.environment }}
+    container:
+      image: ${{ inputs.cli-image }}
+    env:
+      RPC_URL: ${{ secrets.PROGRAM_BUFFER_RPC_URL || inputs.rpc-url }}
+      PROPOSER: ${{ inputs.proposer }}
+      REFUND_TO: ${{ inputs.refund-to }}
+    steps:
+      - id: tools
+        uses: $/actions/program-buffer
+        with:
+          signing: true
+
+      - name: Load the proposer key
+        shell: bash
+        env:
+          PB: ${{ steps.tools.outputs.script }}
+          KEYPAIR: ${{ secrets.PROGRAM_BUFFER_KEYPAIR }}
+        run: python3 -I "$PB" load-key --proposer "$PROPOSER" --out "$RUNNER_TEMP/proposer.json"
+
+      - name: Close the proposer's buffers
+        shell: bash
+        env:
+          PB: ${{ steps.tools.outputs.script }}
+        run: python3 -I "$PB" close-buffers --rpc "$RPC_URL" --keypair "$RUNNER_TEMP/proposer.json" --refund-to "$REFUND_TO"
+
+      - name: Return the proposer's balance
+        if: always()
+        shell: bash
+        env:
+          PB: ${{ steps.tools.outputs.script }}
+        run: python3 -I "$PB" sweep --rpc "$RPC_URL" --keypair "$RUNNER_TEMP/proposer.json" --refund-to "$REFUND_TO"
+
+      - name: Remove the key
+        if: always()
+        shell: bash
+        run: rm -f "$RUNNER_TEMP/proposer.json"

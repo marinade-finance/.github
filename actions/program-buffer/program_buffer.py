@@ -1138,6 +1138,22 @@ def cmd_handoff(args):
     log(f"handed off to {authority}")
 
 
+def cmd_load_key(args):
+    """Writes the KEYPAIR environment variable (the secret) to --out, refusing a key other than --proposer."""
+    try:
+        key = Keypair(bytes(json.loads(os.environ.get("KEYPAIR") or "null") or []))
+    except (json.JSONDecodeError, TypeError, ValueError) as e:
+        raise Failure(f"PROGRAM_BUFFER_KEYPAIR is not a keypair JSON array: {type(e).__name__}") from None
+    except Failure:
+        raise Failure("PROGRAM_BUFFER_KEYPAIR is not set on this job's environment, or is not a keypair") from None
+    if key.pubkey != args.proposer:
+        raise Failure(f"PROGRAM_BUFFER_KEYPAIR is {key.pubkey}, the caller names proposer {args.proposer}")
+    fd = os.open(args.out, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as f:
+        json.dump(list(key.secret64), f)
+    log(f"proposer key {key.pubkey} loaded")
+
+
 def find_buffers(rpc: Rpc, authority: str) -> list[dict]:
     """BPF loader and Program Metadata buffers whose authority is `authority`."""
     auth = pubkey_bytes(authority)
@@ -1285,7 +1301,7 @@ def cmd_proposal(args):
 
 
 def verification_section(settings: dict, plan: dict, args, program_buffer: str | None,
-                         idl_buffer: str | None, authority: str) -> list[str]:
+                         idl_buffer: str | None, authority: str, holder: str | None = None) -> list[str]:
     repo_url = f"https://github.com/{args.repository}"
     name = settings["library-name"]
     build_cmd = shlex.join(settings["build-argv"])
@@ -1337,11 +1353,11 @@ def verification_section(settings: dict, plan: dict, args, program_buffer: str |
         lines += [
             "",
             "With the Solana CLI ([install](https://docs.anza.xyz/cli/install)), check that only the governance can "
-            "use the buffer:",
+            "use the buffer" + (" (once handed off; until then it is the proposer's)" if holder else "") + ":",
             "",
             "```bash",
             f"solana program show -u {rpc} {program_buffer}",
-            f"# Authority: {authority}",
+            f"# Authority: {authority}" + (f"   (before the handoff: {holder})" if holder else ""),
             "```",
         ]
     idl = plan.get("idl")
@@ -1368,6 +1384,50 @@ def verification_section(settings: dict, plan: dict, args, program_buffer: str |
                 ".encode()).hexdigest())'",
             ]
         lines += [f"# expect {idl['canonical_json_sha256']}", "```"]
+    return lines
+
+
+def proposal_section(payloads: dict, gov: dict, refund_to: str, review: bool) -> list[str]:
+    artifact = "program-buffer-review" if review else "program-buffer-proposal"
+    lines = [
+        "## Proposal" + (" (create it only after the handoff)" if review else ""),
+        "",
+        f"Governance `{gov.get('governance', '')}`, council side. The manifests are in the "
+        f"`{artifact}` artifact of this run.",
+        "",
+        "With [spl-governance-cli](https://github.com/marinade-finance/spl-governance-cli) 2.x "
+        "(`develop` until released; `pnpm install && pnpm build`, then `pnpm cli`), "
+        "signing with a Ledger:",
+        "",
+        "```bash",
+        "pnpm cli -u https://api.mainnet-beta.solana.com -k usb://ledger proposal create-batch proposal.yaml",
+        "pnpm cli -u https://api.mainnet-beta.solana.com proposal show <PROPOSAL>",
+        "pnpm cli -u https://api.mainnet-beta.solana.com -k usb://ledger proposal sign-off <PROPOSAL>",
+        "```",
+        "",
+        "Each transaction below executes its instructions atomically; execute them in order "
+        "(one run too early fails without effect). A single-instruction transaction can also be added in the "
+        "[Realms UI](https://app.realms.today/dao/" + gov.get("realm", "") + ") as an "
+        "*Execute Custom Instruction* with its base64; insert the multi-instruction ones with the CLI, "
+        "which keeps them in one transaction (the IDL initialize must not run before its write).",
+        "",
+    ]
+    for i, group in enumerate(payloads["upgrade"], 1):
+        lines.append(f"Transaction {i}:")
+        lines.append("")
+        for entry in group:
+            lines += [f"- {entry['label']}", "", f"  ```text\n  {entry['base64']}\n  ```", ""]
+    lines += [
+        "### If the vote fails",
+        "",
+        ("After the handoff the buffers belong to the governance. " if review
+         else "The buffers now belong to the governance. ")
+        + "`abort.yaml` (same artifact) proposes closing them, returning their rent to `" + refund_to + "`:",
+        "",
+    ]
+    for group in payloads["abort"]:
+        for entry in group:
+            lines += [f"- {entry['label']}", "", f"  ```text\n  {entry['base64']}\n  ```", ""]
     return lines
 
 
@@ -1425,13 +1485,15 @@ def cmd_report(args):
                   f"({idl['bytes']} bytes, {idl['packed_bytes']} zlib).", ""]
     if args.idl_compare and Path(args.idl_compare).is_file():
         lines += idl_comparison_section(read_json(args.idl_compare), Path(args.idl_compare).parent)
+    top = lines.index("| Setting | Value | From |")
+    action: list[str] = []
     if args.stage == "build":
         if args.dry_run:
-            lines += ["**Dry run**: nothing was written. Run again with dry-run off to propose this build.", ""]
+            action += ["**Dry run**: nothing was written. Run again with dry-run off to propose this build.", ""]
         elif plan.get("proposer"):
             costs = plan["costs"]
             rows = "\n".join(f"| {k.replace('_', ' ')} | {sol(v)} |" for k, v in costs.items())
-            lines += [
+            action += [
                 "## Funding",
                 "",
                 f"Send **{sol(plan['required_lamports'])} SOL** to the proposer `{plan['proposer']}` "
@@ -1441,54 +1503,42 @@ def cmd_report(args):
                 "| --- | --- |",
                 rows,
                 "",
-                f"{sol(plan['refundable_lamports'])} SOL returns to `{plan['refund_to']}` when the upgrade executes "
-                "(or when the abort proposal closes the buffers); the IDL account keeps its rent. "
-                "What the run does not spend is swept back to it at the end of the run, and a failed run "
-                "first closes the buffers it still holds. To cancel instead, reject the approval.",
+                "After writing the buffers the run stops before anything is handed to the governance, with the "
+                "verification steps and the proposal: approve `handoff` to proceed, or reject it and approve "
+                f"`refund` to get back everything but the fees, to `{plan['refund_to']}`. After the handoff, "
+                f"{sol(plan['refundable_lamports'])} SOL returns there when the upgrade executes (or when the "
+                "abort proposal closes the buffers); the IDL account keeps its rent. A failed run closes the "
+                "buffers it still holds and sweeps the proposer. To cancel now, reject the `write` approval.",
                 "",
             ]
+    if args.stage == "review":
+        action += [
+            "## Decide",
+            "",
+            f"The buffers are written and verified, and they still belong to the proposer `{plan['proposer']}`: "
+            "nothing is handed to the governance yet, and nothing below can be proposed before it is.",
+            "",
+            "- **Proceed**: approve the `handoff` job. It "
+            + ("extends the program data (irreversible), " if extend else "")
+            + f"hands the buffers to `{authority}` and prints this proposal again as final, with its manifests.",
+            "- **Stop and get the SOL back**: reject the `handoff` job, then approve the `refund` job. It closes "
+            f"the buffers and sends their rent and the proposer's balance to `{args.refund_to}`; only the "
+            "transaction fees already paid are spent.",
+            "",
+            "If the run is gone (cancelled, or the approval expired after 30 days) while the buffers are still the "
+            "proposer's, the *Program buffer close* workflow does the same refund.",
+            "",
+        ]
+        lines += proposal_section(read_json(str(Path(args.out_dir) / "payloads.json")), gov, args.refund_to,
+                                  review=True)
     if args.stage == "proposal":
-        out = Path(args.out_dir)
-        payloads = read_json(str(out / "payloads.json"))
-        lines += [
-            "## Proposal",
-            "",
-            f"Governance `{gov.get('governance', '')}`, council side. The manifests are in the "
-            "`program-buffer-proposal` artifact of this run.",
-            "",
-            "With [spl-governance-cli](https://github.com/marinade-finance/spl-governance-cli) 2.x "
-            "(`develop` until released; `pnpm install && pnpm build`, then `pnpm cli`), "
-            "signing with a Ledger:",
-            "",
-            "```bash",
-            "pnpm cli -u https://api.mainnet-beta.solana.com -k usb://ledger proposal create-batch proposal.yaml",
-            "pnpm cli -u https://api.mainnet-beta.solana.com proposal show <PROPOSAL>",
-            "pnpm cli -u https://api.mainnet-beta.solana.com -k usb://ledger proposal sign-off <PROPOSAL>",
-            "```",
-            "",
-            "Each transaction below executes its instructions atomically; execute them in order "
-            "(one run too early fails without effect). A single-instruction transaction can also be added in the "
-            "[Realms UI](https://app.realms.today/dao/" + gov.get("realm", "") + ") as an "
-            "*Execute Custom Instruction* with its base64; insert the multi-instruction ones with the CLI, "
-            "which keeps them in one transaction (the IDL initialize must not run before its write).",
-            "",
-        ]
-        for i, group in enumerate(payloads["upgrade"], 1):
-            lines.append(f"Transaction {i}:")
-            lines.append("")
-            for entry in group:
-                lines += [f"- {entry['label']}", "", f"  ```text\n  {entry['base64']}\n  ```", ""]
-        lines += [
-            "### If the vote fails",
-            "",
-            "The buffers now belong to the governance. `abort.yaml` (same artifact) proposes closing them, "
-            "returning their rent to `" + args.refund_to + "`:",
-            "",
-        ]
-        for group in payloads["abort"]:
-            for entry in group:
-                lines += [f"- {entry['label']}", "", f"  ```text\n  {entry['base64']}\n  ```", ""]
-    lines += verification_section(settings, plan, args, program_buffer, idl_buffer, authority)
+        lines += proposal_section(read_json(str(Path(args.out_dir) / "payloads.json")), gov, args.refund_to,
+                                  review=False)
+    if action and action[0].startswith("## "):
+        action += ["## Build", ""]
+    lines[top:top] = action
+    holder = plan.get("proposer") if args.stage == "review" else None
+    lines += verification_section(settings, plan, args, program_buffer, idl_buffer, authority, holder)
     text = "\n".join(lines) + "\n"
     if args.out:
         Path(args.out).write_text(text)
@@ -1589,6 +1639,10 @@ def main(argv=None):
     c.add_argument("--idl", default="")
     c.add_argument("--compute-unit-price", type=int, default=0)
 
+    c = command("load-key", cmd_load_key)
+    c.add_argument("--proposer", required=True)
+    c.add_argument("--out", required=True)
+
     c = command("close-buffers", cmd_close_buffers, rpc=True, keypair=True)
     c.add_argument("--refund-to", required=True)
     c.add_argument("--compute-unit-price", type=int, default=0)
@@ -1609,7 +1663,7 @@ def main(argv=None):
     c.add_argument("--out-dir", required=True)
 
     c = command("report", cmd_report)
-    c.add_argument("--stage", choices=("build", "proposal"), required=True)
+    c.add_argument("--stage", choices=("build", "review", "proposal"), required=True)
     c.add_argument("--idl-compare", default="")
     c.add_argument("--dry-run", action="store_true")
     c.add_argument("--settings", required=True)

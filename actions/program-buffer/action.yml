@@ -2,6 +2,11 @@ name: program-buffer tools
 description: >-
   Puts program_buffer.py, the tooling of the program-buffer workflows, on the runner.
   Called with `uses: $/actions/program-buffer`, so the script is the one of the workflow's own commit.
+inputs:
+  signing:
+    description: Install python3-cryptography (apt, Debian-based container) for the commands that sign.
+    required: false
+    default: "false"
 outputs:
   script:
     description: Path of program_buffer.py
@@ -16,3 +21,11 @@ runs:
         script="$GITHUB_ACTION_PATH/program_buffer.py"
         test -f "$script"
         echo "script=$script" >> "$GITHUB_OUTPUT"
+
+    - if: inputs.signing == 'true'
+      shell: bash
+      run: |
+        set -euo pipefail
+        export DEBIAN_FRONTEND=noninteractive
+        apt-get update -qq
+        apt-get install -y -qq --no-install-recommends python3-cryptography > /dev/null

@@ -65,30 +65,15 @@ jobs:
 
       - id: tools
         uses: $/actions/program-buffer
-
-      - name: Install the signing dependency
-        shell: bash
-        run: |
-          set -euo pipefail
-          export DEBIAN_FRONTEND=noninteractive
-          apt-get update -qq
-          apt-get install -y -qq --no-install-recommends python3-cryptography > /dev/null
+        with:
+          signing: true
 
       - name: Load the proposer key
         shell: bash
         env:
+          PB: ${{ steps.tools.outputs.script }}
           KEYPAIR: ${{ secrets.PROGRAM_BUFFER_KEYPAIR }}
-        run: |
-          set -euo pipefail
-          [[ -n "$KEYPAIR" ]] || { echo "::error::The PROGRAM_BUFFER_KEYPAIR secret is not set on this job's environment"; exit 1; }
-          umask 077
-          printf '%s' "$KEYPAIR" > "$RUNNER_TEMP/proposer.json"
-          actual=$(solana-keygen pubkey "$RUNNER_TEMP/proposer.json")
-          if [[ "$actual" != "$PROPOSER" ]]; then
-            rm -f "$RUNNER_TEMP/proposer.json"
-            echo "::error::PROGRAM_BUFFER_KEYPAIR is $actual, the caller names proposer $PROPOSER"
-            exit 1
-          fi
+        run: python3 -I "$PB" load-key --proposer "$PROPOSER" --out "$RUNNER_TEMP/proposer.json"
 
       - name: Close the proposer's buffers
         shell: bash

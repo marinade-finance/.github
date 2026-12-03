@@ -227,10 +227,14 @@ Then trigger it from the **Actions** tab. RPC URLs default to the public Solana 
 A manually dispatched reusable workflow that prepares a program upgrade for an SPL Governance vote. Nobody needs the build to come from CI: voters rebuild the commit themselves and compare hashes. The workflow does the chores around that and holds one funded hot key for the length of a run.
 
 1. **build** (no secrets): checks out `ref` (any commit, tag or branch), builds it with `solana-verify`, generates its IDL, reads the deployed hash and upgrade authority, and prints the SOL the run needs. A **dry run** stops here. Use one to check a past commit against the deployment.
-2. **write** waits for approval of the caller's environment. The approver confirms the proposer is funded. The job then writes the program buffer and an IDL buffer ([Program Metadata](https://github.com/solana-program/program-metadata) canonical `idl`). It hands both to the upgrade authority in one transaction, reads them back against the build, and renders the proposal. This job downloads the build's artifacts and runs none of the repository's code.
-3. Everything the proposer still holds at the end is swept to `refund-to`. A failed or cancelled run first closes the buffers it has not handed off yet.
+2. **write** waits for approval of the caller's environment. The approver confirms the proposer is funded. The job writes the program buffer and an IDL buffer ([Program Metadata](https://github.com/solana-program/program-metadata) canonical `idl`) and reads them back against the build. The buffers still belong to the proposer. The summary (and the `program-buffer-review` artifact) shows the verification steps and the proposal they will get.
+3. Then you decide, with a second approval of the same environment:
+   - **handoff** (approve it): extends the program data when needed, hands both buffers to the upgrade authority in one transaction, renders the final proposal and sweeps the proposer's balance to `refund-to`.
+   - **refund** (reject `handoff`, then approve `refund`): closes both buffers and sweeps everything to `refund-to`. Only the fees already paid are spent.
 
-The run summary and the `program-buffer-proposal` artifact hold:
+The jobs after build download its artifacts and run none of the repository's code. A failed or cancelled job closes the buffers the proposer still holds and sweeps it.
+
+The run summary and the `program-buffer-proposal` artifact (after the handoff) hold:
 
 - the built, buffer and deployed hashes;
 - verification steps for macOS (zsh) and Ubuntu/Debian, with every value written out;
@@ -250,7 +254,7 @@ The governance runs each proposal transaction as one instruction, and its inner 
 
 The program data must hold the new code before `Upgrade`. The plan grows it, and charges only the rent the account does not already hold. Programs deployed before the rent reduction often hold enough already. The rent stays with the program and is not refundable. How the extension happens depends on one feature gate, which the tool reads from the cluster:
 
-- **`ExtendProgramChecked` inactive** (mainnet as of November 2026; the gate `2oMRZEDW…` is not scheduled). Only the permissionless `ExtendProgram` exists, and the runtime refuses it inside an inner instruction, so no governance proposal can extend a program. The write job's proposer extends the program data before the vote, by at least 10,240 bytes (mainnet's minimum). This is irreversible but harmless: the deployed code stays as it is.
+- **`ExtendProgramChecked` inactive** (mainnet as of November 2026; the gate `2oMRZEDW…` is not scheduled). Only the permissionless `ExtendProgram` exists, and the runtime refuses it inside an inner instruction, so no governance proposal can extend a program. The handoff job's proposer extends the program data before the vote, by at least 10,240 bytes (mainnet's minimum). This is irreversible but harmless: the deployed code stays as it is.
 - **`ExtendProgramChecked` active.** Only the upgrade authority can extend. The proposal carries one 10,240-byte `ExtendProgramChecked` per transaction before the upgrade, because a program extends once per block. The proposer prefunds the rent at the handoff, and it stays in the program data even if the vote fails.
 
 ### Setup per program repository
@@ -280,7 +284,7 @@ jobs:
       idl: anchor
 ```
 
-`program-buffer-close.yml` is the manual cleanup for a run whose runner was lost: it closes the proposer's buffers and sweeps its balance.
+`program-buffer-close.yml` is the manual cleanup for buffers the proposer still holds when the run can no longer refund them (runner lost, run cancelled, approval expired after 30 days): it closes the proposer's buffers and sweeps its balance. After the handoff the buffers belong to the governance, and only its `abort.yaml` proposal closes them.
 
 ### Build settings
 
