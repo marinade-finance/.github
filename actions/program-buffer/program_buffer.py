@@ -12,6 +12,7 @@ import difflib
 import hashlib
 import json
 import os
+import re
 import shlex
 import struct
 import subprocess
@@ -723,7 +724,7 @@ def canonical_json(raw: bytes) -> str:
 
 
 SETTING_KEYS = ("library-name", "base-image", "solana-verify-version", "cargo-args", "idl", "anchor-image",
-                "idl-committed")
+                "idl-rust-toolchain", "idl-committed")
 
 
 def cmd_settings(args):
@@ -767,6 +768,8 @@ def cmd_settings(args):
             raise Failure("idl = 'anchor' needs Anchor.toml [toolchain] anchor_version or anchor-image")
         resolved["anchor-image"] = f"solanafoundation/anchor:v{anchor}"
     resolved["idl"] = idl
+    if resolved["idl-rust-toolchain"] and not re.fullmatch(r"[A-Za-z0-9._-]+", resolved["idl-rust-toolchain"]):
+        raise Failure(f"idl-rust-toolchain {resolved['idl-rust-toolchain']!r} is not a rustup toolchain name")
 
     cargo_args = resolved["cargo-args"].replace("{commit}", commit).replace("{commit_short}", commit[:7])
     try:
@@ -792,6 +795,16 @@ def cmd_build(args):
     subprocess.run(settings["build-argv"], cwd=args.workspace, check=True)
 
 
+def anchor_idl_argv(settings: dict, workspace: str, out: str) -> list[str]:
+    """`anchor idl build` in anchor-image. Anchor builds the IDL on RUSTUP_TOOLCHAIN (installing it), else on
+    the image's `nightly`, which can be older than what Cargo.lock needs."""
+    argv = ["docker", "run", "--rm", "-v", f"{workspace}:/work", "-w", "/work"]
+    if settings.get("idl-rust-toolchain"):
+        argv += ["-e", f"RUSTUP_TOOLCHAIN={settings['idl-rust-toolchain']}"]
+    return argv + ["--entrypoint", "anchor", settings["anchor-image"],
+                   "idl", "build", "-p", settings["library-name"], "-o", out]
+
+
 def cmd_idl(args):
     settings = read_json(args.settings)
     workspace = Path(args.workspace).resolve()
@@ -801,9 +814,7 @@ def cmd_idl(args):
         log("No IDL configured (idl = 'none')")
         return
     if mode == "anchor":
-        argv = ["docker", "run", "--rm", "-v", f"{workspace}:/work", "-w", "/work", "--entrypoint", "anchor",
-                settings["anchor-image"], "idl", "build", "-p", settings["library-name"],
-                "-o", "/work/target/program-buffer-idl.json"]
+        argv = anchor_idl_argv(settings, str(workspace), "/work/target/program-buffer-idl.json")
         log("$ " + shlex.join(argv))
         subprocess.run(argv, check=True)
         raw = (workspace / "target" / "program-buffer-idl.json").read_bytes()
@@ -1363,8 +1374,8 @@ def verification_section(settings: dict, plan: dict, args, program_buffer: str |
     idl = plan.get("idl")
     if idl:
         if settings["idl"] == "anchor":
-            regen = (f"docker run --rm -v \"$PWD\":/work -w /work --entrypoint anchor {settings['anchor-image']} "
-                     f"idl build -p {name} -o /work/idl.json")
+            regen = shlex.join(anchor_idl_argv(settings, "WORKDIR", "/work/idl.json")).replace(
+                "WORKDIR:/work", '"$PWD":/work')
         else:
             regen = f"cp {settings['idl']} idl.json"
         lines += [

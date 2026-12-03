@@ -43,7 +43,7 @@ on:
       settings-file:
         description: >-
           TOML read at `ref` whose keys (library-name, base-image, solana-verify-version, cargo-args,
-          idl, anchor-image, idl-committed) override the inputs of the same name.
+          idl, anchor-image, idl-rust-toolchain, idl-committed) override the inputs of the same name.
         required: false
         default: .github/program-buffer.toml
         type: string
@@ -74,6 +74,13 @@ on:
         type: string
       anchor-image:
         description: Image for anchor idl build; derived from Anchor.toml [toolchain] anchor_version when empty.
+        required: false
+        default: ""
+        type: string
+      idl-rust-toolchain:
+        description: >-
+          Rust toolchain anchor idl build runs on inside anchor-image (it needs a nightly, e.g.
+          nightly-2026-07-01). Empty uses the image's own nightly, which can be older than Cargo.lock needs.
         required: false
         default: ""
         type: string
@@ -183,12 +190,14 @@ jobs:
           CARGO_ARGS: ${{ inputs.cargo-args }}
           IDL: ${{ inputs.idl }}
           ANCHOR_IMAGE: ${{ inputs.anchor-image }}
+          IDL_RUST_TOOLCHAIN: ${{ inputs.idl-rust-toolchain }}
           IDL_COMMITTED: ${{ inputs.idl-committed }}
         run: |
           python3 -I "$PB" settings --workspace source --file "$SETTINGS_FILE" --out pb/settings.json \
             --library-name "$LIBRARY_NAME" --base-image "$BASE_IMAGE" \
             --solana-verify-version "$SOLANA_VERIFY_VERSION" --cargo-args "$CARGO_ARGS" \
-            --idl "$IDL" --anchor-image "$ANCHOR_IMAGE" --idl-committed "$IDL_COMMITTED"
+            --idl "$IDL" --anchor-image "$ANCHOR_IMAGE" --idl-rust-toolchain "$IDL_RUST_TOOLCHAIN" \
+            --idl-committed "$IDL_COMMITTED"
 
       - name: Pull build images
         shell: bash
