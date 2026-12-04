@@ -319,6 +319,7 @@ jobs:
         run: |
           python3 -I "$PB" idl-compare --rpc "$RPC_URL" --workspace source --settings pb/settings.json \
             --program "$PROGRAM_ID" --idl pb/idl/idl.json --out-dir pb/idl
+          git -C source rev-parse HEAD > pb/idl/idl-commit
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -353,6 +354,18 @@ jobs:
 
       - id: tools
         uses: $/actions/program-buffer
+
+      - name: Build and IDL are of one commit
+        shell: bash
+        env:
+          REF: ${{ inputs.ref }}
+        run: |
+          built=$(jq -r .commit pb/settings.json)
+          idl=$(cat pb/idl-commit)
+          [[ "$built" == "$idl" ]] || {
+            echo "::error::build compiled $built, idl generated $idl: '$REF' moved during the run; start a new run with ref set to a commit"
+            exit 1
+          }
 
       - name: Funding plan
         id: plan
