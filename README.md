@@ -267,12 +267,13 @@ The program data must hold the new code before `Upgrade`. The plan grows it, and
    - secret `PROGRAM_BUFFER_RPC_URL` set to a mainnet RPC that lands transactions (the public endpoint drops buffer writes).
 
    The environment's branch rule decides where the workflow file comes from, not what is built, so any `ref` can still be proposed. The write job also refuses to run outside the default branch.
-3. Add the callers and put the key's public key in their `proposer:` (distributor's [`program-buffer.yml`](https://github.com/marinade-finance/distributor/blob/main/.github/workflows/program-buffer.yml) is the example). Both callers share one `concurrency` group. Pin the reusable workflow by commit SHA: it handles a funded key.
+3. Add the callers and put the key's public key in their `proposer:` (distributor's [`program-buffer.yml`](https://github.com/marinade-finance/distributor/blob/main/.github/workflows/program-buffer.yml) is the example). Both callers pass `secrets: inherit` (without it `write` gets no key) and share one `concurrency` group. Pin the reusable workflow by commit SHA: it handles a funded key.
 
 ```yaml
 jobs:
   program-buffer:
     uses: marinade-finance/.github/.github/workflows/program-buffer.yml@<sha>
+    secrets: inherit # the only way the called jobs see the environment's secrets
     with:
       ref: ${{ inputs.ref }}
       dry-run: ${{ inputs.dry-run }}

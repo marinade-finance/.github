@@ -113,10 +113,10 @@ on:
         type: number
     secrets:
       PROGRAM_BUFFER_KEYPAIR:
-        description: Set it on the environment; an environment secret takes precedence over a passed one.
+        description: Set it on the environment; the caller passes secrets inherit, the only way the job sees it.
         required: false
       PROGRAM_BUFFER_RPC_URL:
-        description: Mainnet RPC that lands transactions reliably; set it on the environment.
+        description: Mainnet RPC that lands transactions reliably; set it on the environment (secrets inherit).
         required: false
     outputs:
       built-hash:

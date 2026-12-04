@@ -936,12 +936,11 @@ def idl_comparison_section(compare: dict, out_dir: Path) -> list[str]:
         if committed.get("missing"):
             lines.append(f"- Committed `{committed['path']}`: not in the built commit.")
         else:
-            lines += describe(f"Committed `{committed['path']}` against the generated IDL, which is what gets "
-                              "published", committed)
+            lines += describe(f"Committed `{committed['path']}` vs generated (published)", committed)
     onchain = compare.get("onchain")
     if onchain:
-        lines += (["- On chain: no IDL yet; the proposal creates it."] if onchain.get("missing")
-                  else describe("On chain against the generated IDL, what the proposal changes", onchain))
+        lines += (["- On chain: none yet; the proposal creates it."] if onchain.get("missing")
+                  else describe("On chain vs generated (what the proposal changes)", onchain))
     return ["## IDL", "", *lines, ""] if lines else []
 
 
@@ -1156,7 +1155,8 @@ def cmd_load_key(args):
     except (json.JSONDecodeError, TypeError, ValueError) as e:
         raise Failure(f"PROGRAM_BUFFER_KEYPAIR is not a keypair JSON array: {type(e).__name__}") from None
     except Failure:
-        raise Failure("PROGRAM_BUFFER_KEYPAIR is not set on this job's environment, or is not a keypair") from None
+        raise Failure("PROGRAM_BUFFER_KEYPAIR is empty or not a keypair: set it on the environment, and pass "
+                      "`secrets: inherit` from the caller") from None
     if key.pubkey != args.proposer:
         raise Failure(f"PROGRAM_BUFFER_KEYPAIR is {key.pubkey}, the caller names proposer {args.proposer}")
     fd = os.open(args.out, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
@@ -1320,9 +1320,7 @@ def verification_section(settings: dict, plan: dict, args, program_buffer: str |
     lines = [
         "## Verify it yourself",
         "",
-        "Rebuild from a clean clone and compare the hashes. Nothing below depends on this workflow.",
-        "",
-        "Prerequisites, macOS (zsh):",
+        "macOS (zsh):",
         "",
         "```zsh",
         "# Docker Desktop: https://docs.docker.com/desktop/setup/install/mac-install/",
@@ -1332,7 +1330,7 @@ def verification_section(settings: dict, plan: dict, args, program_buffer: str |
         "export DOCKER_DEFAULT_PLATFORM=linux/amd64",
         "```",
         "",
-        "Prerequisites, Ubuntu/Debian (bash):",
+        "Ubuntu/Debian (bash):",
         "",
         "```bash",
         "sudo apt-get install -y docker.io git pkg-config libudev-dev build-essential",
@@ -1341,7 +1339,7 @@ def verification_section(settings: dict, plan: dict, args, program_buffer: str |
         f"cargo install solana-verify --version {settings['solana-verify-version']} --locked",
         "```",
         "",
-        "Build and compare (the same in zsh and bash):",
+        "Build and compare (zsh or bash):",
         "",
         "```bash",
         f"git clone {repo_url} && cd {args.repository.split('/')[-1]}",
@@ -1363,8 +1361,7 @@ def verification_section(settings: dict, plan: dict, args, program_buffer: str |
     if program_buffer:
         lines += [
             "",
-            "With the Solana CLI ([install](https://docs.anza.xyz/cli/install)), check that only the governance can "
-            "use the buffer" + (" (once handed off; until then it is the proposer's)" if holder else "") + ":",
+            "Buffer authority ([Solana CLI](https://docs.anza.xyz/cli/install)):",
             "",
             "```bash",
             f"solana program show -u {rpc} {program_buffer}",
@@ -1380,7 +1377,7 @@ def verification_section(settings: dict, plan: dict, args, program_buffer: str |
             regen = f"cp {settings['idl']} idl.json"
         lines += [
             "",
-            f"The IDL (`{idl['canonical_json_sha256']}` is the sha256 of its key-sorted compact JSON):",
+            "IDL (sha256 of the key-sorted compact JSON):",
             "",
             "```bash",
             regen,
@@ -1403,12 +1400,9 @@ def proposal_section(payloads: dict, gov: dict, refund_to: str, review: bool) ->
     lines = [
         "## Proposal" + (" (create it only after the handoff)" if review else ""),
         "",
-        f"Governance `{gov.get('governance', '')}`, council side. The manifests are in the "
-        f"`{artifact}` artifact of this run.",
-        "",
-        "With [spl-governance-cli](https://github.com/marinade-finance/spl-governance-cli) 2.x "
-        "(`develop` until released; `pnpm install && pnpm build`, then `pnpm cli`), "
-        "signing with a Ledger:",
+        f"Governance `{gov.get('governance', '')}` (council). Manifests: `{artifact}` artifact. "
+        "[spl-governance-cli](https://github.com/marinade-finance/spl-governance-cli) 2.x "
+        "(`develop`; `pnpm install && pnpm build`):",
         "",
         "```bash",
         "pnpm cli -u https://api.mainnet-beta.solana.com -k usb://ledger proposal create-batch proposal.yaml",
@@ -1416,11 +1410,9 @@ def proposal_section(payloads: dict, gov: dict, refund_to: str, review: bool) ->
         "pnpm cli -u https://api.mainnet-beta.solana.com -k usb://ledger proposal sign-off <PROPOSAL>",
         "```",
         "",
-        "Each transaction below executes its instructions atomically; execute them in order "
-        "(one run too early fails without effect). A single-instruction transaction can also be added in the "
-        "[Realms UI](https://app.realms.today/dao/" + gov.get("realm", "") + ") as an "
-        "*Execute Custom Instruction* with its base64; insert the multi-instruction ones with the CLI, "
-        "which keeps them in one transaction (the IDL initialize must not run before its write).",
+        "Execute the transactions in order. A single-instruction one also fits [Realms]"
+        "(https://app.realms.today/dao/" + gov.get("realm", "") + ") *Execute Custom Instruction*; "
+        "add multi-instruction ones with the CLI.",
         "",
     ]
     for i, group in enumerate(payloads["upgrade"], 1):
@@ -1431,9 +1423,7 @@ def proposal_section(payloads: dict, gov: dict, refund_to: str, review: bool) ->
     lines += [
         "### If the vote fails",
         "",
-        ("After the handoff the buffers belong to the governance. " if review
-         else "The buffers now belong to the governance. ")
-        + "`abort.yaml` (same artifact) proposes closing them, returning their rent to `" + refund_to + "`:",
+        "`abort.yaml` (same artifact) closes the buffers; rent to `" + refund_to + "`:",
         "",
     ]
     for group in payloads["abort"]:
@@ -1454,7 +1444,7 @@ def cmd_report(args):
     lines = [
         f"# {settings['library-name']} at `{settings['commit'][:7]}`",
         "",
-        f"Program `{plan['program']}`, built from [{args.repository}@{settings['commit'][:7]}]"
+        f"Program `{plan['program']}` from [{args.repository}@{settings['commit'][:7]}]"
         f"(https://github.com/{args.repository}/commit/{settings['commit']}).",
         "",
         "| | Executable hash |",
@@ -1462,9 +1452,9 @@ def cmd_report(args):
         f"| Built here | `{built}` |",
     ]
     if program_buffer:
-        lines.append(f"| Buffer `{program_buffer}` (read back) | `{built}` |")
+        lines.append(f"| Buffer `{program_buffer}` | `{built}` |")
     lines += [
-        f"| Deployed (last deploy at slot {onchain['last_deploy_slot']}) | `{deployed}` |",
+        f"| Deployed (slot {onchain['last_deploy_slot']}) | `{deployed}` |",
         "",
         ("**The built commit is what is deployed.**" if built == deployed
          else "The built commit differs from what is deployed."),
@@ -1476,68 +1466,58 @@ def cmd_report(args):
         if settings.get(key):
             lines.append(f"| {key} | `{settings[key]}` | {settings.get('source', {}).get(key, '')} |")
     lines += ["", f"Upgrade authority `{authority}`"
-              + (f": native treasury of governance `{gov['governance']}` (realm `{gov['realm']}`)" if gov else ""), ""]
+              + (f" (treasury of governance `{gov['governance']}`)" if gov else "") + ".", ""]
     extend = plan.get("extend")
     if extend:
-        grows = (f"The build is {plan['so_bytes']} bytes, {extend['growth']} more than the program data holds "
-                 f"({plan['capacity']}), so it grows by {extend['bytes']} bytes to {extend['new_capacity']}; "
-                 f"the {sol(extend['rent'])} SOL of rent this needs stays with the program.")
+        grows = (f"Program data: {plan['capacity']} bytes, build {plan['so_bytes']}; grows by {extend['bytes']}"
+                 + (f" (rent {sol(extend['rent'])} SOL stays with the program)." if extend["rent"] else "."))
         if extend["mode"] == "proposer":
-            lines += [grows + " On this cluster only the permissionless ExtendProgram exists and the runtime "
-                      "refuses it inside a governance transaction, so the proposer extends the program data "
-                      "before the vote. That is irreversible but harmless: the deployed code stays as it is.", ""]
+            lines += [grows + " The proposer extends it at the handoff (irreversible, code unchanged).", ""]
         else:
-            lines += [grows + f" The proposal does it in {len(extend['steps'])} ExtendProgramChecked transactions "
-                      "before the upgrade (a program extends once per block); the proposer prefunds the rent, "
-                      "which stays in the program data also when the vote fails.", ""]
+            lines += [grows + f" The proposal extends it in {len(extend['steps'])} ExtendProgramChecked "
+                      "transactions before the upgrade.", ""]
     if plan.get("idl"):
         idl = plan["idl"]
-        lines += [f"IDL: {idl['mode']} the canonical Program Metadata account `{idl['metadata']}` "
-                  f"({idl['bytes']} bytes, {idl['packed_bytes']} zlib).", ""]
+        lines += [f"IDL: {idl['mode']} `{idl['metadata']}` ({idl['bytes']} bytes).", ""]
     if args.idl_compare and Path(args.idl_compare).is_file():
         lines += idl_comparison_section(read_json(args.idl_compare), Path(args.idl_compare).parent)
     top = lines.index("| Setting | Value | From |")
     action: list[str] = []
     if args.stage == "build":
         if args.dry_run:
-            action += ["**Dry run**: nothing was written. Run again with dry-run off to propose this build.", ""]
+            action += ["**Dry run**: nothing written.", ""]
         elif plan.get("proposer"):
             costs = plan["costs"]
+            balance = plan.get("proposer_balance", 0)
+            short = plan["required_lamports"] - balance
             rows = "\n".join(f"| {k.replace('_', ' ')} | {sol(v)} |" for k, v in costs.items())
             action += [
                 "## Funding",
                 "",
-                f"Send **{sol(plan['required_lamports'])} SOL** to the proposer `{plan['proposer']}` "
-                f"(it holds {sol(plan.get('proposer_balance', 0))} SOL now), then approve the `write` job.",
+                (f"`{plan['proposer']}` holds {sol(balance)} SOL, enough: approve `write`." if short <= 0 else
+                 f"Send **{sol(short)} SOL** to `{plan['proposer']}` (holds {sol(balance)} of "
+                 f"{sol(plan['required_lamports'])} SOL), then approve `write`."),
                 "",
                 "| Cost | SOL |",
                 "| --- | --- |",
                 rows,
                 "",
-                "After writing the buffers the run stops before anything is handed to the governance, with the "
-                "verification steps and the proposal: approve `handoff` to proceed, or reject it and approve "
-                f"`refund` to get back everything but the fees, to `{plan['refund_to']}`. After the handoff, "
-                f"{sol(plan['refundable_lamports'])} SOL returns there when the upgrade executes (or when the "
-                "abort proposal closes the buffers); the IDL account keeps its rent. A failed run closes the "
-                "buffers it still holds and sweeps the proposer. To cancel now, reject the `write` approval.",
+                f"Refunds go to `{plan['refund_to']}`: all but fees on `refund`, "
+                f"{sol(plan['refundable_lamports'])} SOL after an upgrade. Cancel: reject `write`.",
                 "",
             ]
     if args.stage == "review":
         action += [
             "## Decide",
             "",
-            f"The buffers are written and verified, and they still belong to the proposer `{plan['proposer']}`: "
-            "nothing is handed to the governance yet, and nothing below can be proposed before it is.",
+            f"Buffers written and verified, still held by the proposer `{plan['proposer']}`.",
             "",
-            "- **Proceed**: approve the `handoff` job. It "
+            "- **Proceed**: approve `handoff`: "
             + ("extends the program data (irreversible), " if extend else "")
-            + f"hands the buffers to `{authority}` and prints this proposal again as final, with its manifests.",
-            "- **Stop and get the SOL back**: reject the `handoff` job, then approve the `refund` job. It closes "
-            f"the buffers and sends their rent and the proposer's balance to `{args.refund_to}`; only the "
-            "transaction fees already paid are spent.",
+            + f"buffers to `{authority}`.",
+            f"- **Stop**: reject `handoff`, approve `refund`: all but fees back to `{args.refund_to}`.",
             "",
-            "If the run is gone (cancelled, or the approval expired after 30 days) while the buffers are still the "
-            "proposer's, the *Program buffer close* workflow does the same refund.",
+            "Run gone? *Program buffer close* refunds the same.",
             "",
         ]
         lines += proposal_section(read_json(str(Path(args.out_dir) / "payloads.json")), gov, args.refund_to,
