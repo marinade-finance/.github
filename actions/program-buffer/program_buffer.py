@@ -1429,6 +1429,25 @@ def proposal_section(payloads: dict, gov: dict, refund_to: str, review: bool) ->
     for group in payloads["abort"]:
         for entry in group:
             lines += [f"- {entry['label']}", "", f"  ```text\n  {entry['base64']}\n  ```", ""]
+    realm = gov.get("realm", "")
+    txs = " ".join(f"--tx '{','.join(e['base64'] for e in group)}'" for group in payloads["upgrade"])
+    sha = next((part for part in Path(__file__).resolve().parts if re.fullmatch(r"[0-9a-f]{40}", part)), "main")
+    lines += [
+        "### Voters (Realms)",
+        "",
+        f"Open the proposal in [Realms](https://app.realms.today/dao/{realm}); its address is the last part of "
+        "the URL. Check it is exactly this run's before voting:",
+        "",
+        "```bash",
+        f"curl -sSfLO https://raw.githubusercontent.com/marinade-finance/.github/{sha}/actions/program-buffer/"
+        "program_buffer.py",
+        f"python3 -I program_buffer.py check-proposal --proposal <PROPOSAL> --governance {gov.get('governance', '')} "
+        + txs,
+        "```",
+        "",
+        f"After the vote: *Execute* transactions 1 to {len(payloads['upgrade'])} in order.",
+        "",
+    ]
     return lines
 
 
@@ -1551,6 +1570,44 @@ def cmd_decode(args):
                                        for m in ix.accounts]}))
 
 
+GOV_PROPOSAL_TRANSACTION_V2 = 13
+GOV_PROPOSAL_V2 = 14
+
+
+def cmd_check_proposal(args):
+    """Compares a proposal's on-chain transactions with the expected InstructionData base64s."""
+    rpc = Rpc(args.rpc)
+    proposal = rpc.account(args.proposal)
+    if proposal is None or proposal["data"][0] != GOV_PROPOSAL_V2:
+        raise Failure(f"{args.proposal} is not an SPL Governance proposal")
+    governance = b58encode(proposal["data"][1:33])
+    print(f"proposal {args.proposal}, governance {governance} (owner {proposal['owner']})")
+    ok = not args.governance or governance == args.governance
+    if not ok:
+        print(f"MISMATCH: expected governance {args.governance}")
+    result = rpc.call("getProgramAccounts", [proposal["owner"], {"encoding": "base64", "filters": [
+        {"memcmp": {"offset": 0, "bytes": b58encode(bytes([GOV_PROPOSAL_TRANSACTION_V2]))}},
+        {"memcmp": {"offset": 1, "bytes": args.proposal}}]}])
+    onchain = sorted((base64.b64decode(a["account"]["data"][0]) for a in result), key=lambda raw: raw[33:36])
+    expected = [group.split(",") for group in args.tx]
+    if len(onchain) != len(expected):
+        ok = False
+        print(f"MISMATCH: {len(onchain)} transactions on chain, {len(expected)} expected")
+    for i, (raw, want) in enumerate(zip(onchain, expected, strict=False), 1):
+        got = [encode_instruction_data(ix) for ix in decode_proposal_transaction(raw)]
+        if got == want:
+            print(f"transaction {i}: matches ({len(got)} instructions)")
+        else:
+            ok = False
+            print(f"transaction {i}: MISMATCH")
+            for ix in decode_proposal_transaction(raw):
+                print("  on chain:", json.dumps({"program": ix.program, "data": ix.data.hex(),
+                                                 "accounts": [m.pubkey for m in ix.accounts]}))
+    if not ok:
+        raise Failure("the proposal differs from this run's")
+    print("OK: the proposal is exactly this run's")
+
+
 def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     sub = p.add_subparsers(dest="command", required=True)
@@ -1666,6 +1723,12 @@ def main(argv=None):
     c.add_argument("--repository", required=True)
     c.add_argument("--out-dir", default="")
     c.add_argument("--out", default="")
+
+    c = command("check-proposal", cmd_check_proposal)
+    c.add_argument("--rpc", default="https://api.mainnet-beta.solana.com")
+    c.add_argument("--proposal", required=True)
+    c.add_argument("--governance", default="")
+    c.add_argument("--tx", action="append", default=[], help="one transaction: its base64s, comma-separated")
 
     c = command("decode", cmd_decode)
     c.add_argument("--rpc", default="https://api.mainnet-beta.solana.com")
