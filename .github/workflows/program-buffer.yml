@@ -92,7 +92,9 @@ on:
         default: ""
         type: string
       environment:
-        description: Environment of the write job, holding PROGRAM_BUFFER_KEYPAIR and its required reviewers.
+        description: >-
+          Prefix of the three gated environments, <prefix>-write, <prefix>-handoff and <prefix>-refund,
+          each holding PROGRAM_BUFFER_KEYPAIR, PROGRAM_BUFFER_RPC_URL and the required reviewers.
         required: false
         default: program-buffer
         type: string
@@ -373,13 +375,13 @@ jobs:
           retention-days: 90
 
   # write: buffers written and verified, still the proposer's. handoff (proceed) or refund (stop) follows,
-  # each behind its own approval of the environment.
+  # each behind the approval of its own environment, so the approval names the step.
   write:
     needs: plan
     if: ${{ !inputs.dry-run }}
     runs-on: ubuntu-24.04
     timeout-minutes: 120
-    environment: ${{ inputs.environment }}
+    environment: ${{ format('{0}-write', inputs.environment) }}
     container:
       image: ${{ inputs.cli-image }}
     outputs:
@@ -506,7 +508,7 @@ jobs:
     needs: [plan, write]
     runs-on: ubuntu-24.04
     timeout-minutes: 60
-    environment: ${{ inputs.environment }}
+    environment: ${{ format('{0}-handoff', inputs.environment) }}
     container:
       image: ${{ inputs.cli-image }}
     outputs:
@@ -607,7 +609,7 @@ jobs:
     if: ${{ always() && needs.write.result == 'success' && needs.handoff.outputs.started != 'true' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
-    environment: ${{ inputs.environment }}
+    environment: ${{ format('{0}-refund', inputs.environment) }}
     container:
       image: ${{ inputs.cli-image }}
     env:

@@ -1732,7 +1732,9 @@ def main(argv=None):
     c.add_argument("--rpc", default="https://api.mainnet-beta.solana.com")
     c.add_argument("--proposal", required=True)
     c.add_argument("--governance", default="")
-    c.add_argument("--governance-program", default=SPL_GOVERNANCE)
+    c.add_argument("--governance-program", default=SPL_GOVERNANCE,
+                   help="default: Marinade's SPL Governance deployment; the generic one is "
+                        "GovER5Lthms3bLBqWub97yVrMmEogzX7xNjdXpPPCVZw")
     c.add_argument("--tx", action="append", default=[], help="one transaction: its base64s, comma-separated")
 
     c = command("decode", cmd_decode)

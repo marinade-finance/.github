@@ -227,10 +227,10 @@ Then trigger it from the **Actions** tab. RPC URLs default to the public Solana 
 A manually dispatched reusable workflow that prepares a program upgrade for an SPL Governance vote. Nobody needs the build to come from CI: voters rebuild the commit themselves and compare hashes. The workflow does the chores around that and holds one funded hot key for the length of a run.
 
 1. **build**, **idl** and **plan** (no secrets): `build` checks out `ref` (any commit, tag or branch), builds it with `solana-verify` and reads the deployed hash and upgrade authority. In parallel, `idl` generates the IDL and compares it with the committed and on-chain ones; the two compile for different targets and share nothing. `plan` joins them and prints the SOL the run needs. A **dry run** stops here. Use one to check a past commit against the deployment.
-2. **write** waits for approval of the caller's environment. The approver confirms the proposer is funded. The job writes the program buffer and an IDL buffer ([Program Metadata](https://github.com/solana-program/program-metadata) canonical `idl`) and reads them back against the build. The buffers still belong to the proposer. The summary (and the `program-buffer-review` artifact) shows the verification steps and the proposal they will get.
-3. Then you decide, with a second approval of the same environment:
-   - **handoff** (approve it): extends the program data when needed, hands both buffers to the upgrade authority in one transaction, renders the final proposal and sweeps the proposer's balance to `refund-to`.
-   - **refund** (reject `handoff`, then approve `refund`): closes both buffers and sweeps everything to `refund-to`. Only the fees already paid are spent.
+2. **write** waits for approval of the `program-buffer-write` environment. The approver confirms the proposer is funded. The job writes the program buffer and an IDL buffer ([Program Metadata](https://github.com/solana-program/program-metadata) canonical `idl`) and reads them back against the build. The buffers still belong to the proposer. The summary (and the `program-buffer-review` artifact) shows the verification steps and the proposal they will get.
+3. Then you decide. Each step has its own environment, so the approval dialog and the run's log name it:
+   - **handoff** (approve `program-buffer-handoff`): extends the program data when needed, hands both buffers to the upgrade authority in one transaction, renders the final proposal and sweeps the proposer's balance to `refund-to`.
+   - **refund** (reject `program-buffer-handoff`, then approve `program-buffer-refund`): closes both buffers and sweeps everything to `refund-to`. Only the fees already paid are spent.
 
 The jobs after build download its artifacts and run none of the repository's code. A failed or cancelled job closes the buffers the proposer still holds and sweeps it.
 
@@ -260,14 +260,14 @@ The program data must hold the new code before `Upgrade`. The plan grows it, and
 ### Setup per program repository
 
 1. On a trusted machine, run `solana-keygen new -o proposer.json`. Use one key per repository: a failed run closes every buffer its key holds.
-2. Create the environment `program-buffer`:
+2. Create the environments `program-buffer-write`, `program-buffer-handoff` and `program-buffer-refund` (the cleanup workflow uses the last), each with:
    - required reviewers, with *Prevent self-review* on;
    - deployment branches limited to the default branch;
    - secret `PROGRAM_BUFFER_KEYPAIR` set to the content of `proposer.json`;
    - secret `PROGRAM_BUFFER_RPC_URL` set to a mainnet RPC that lands transactions (the public endpoint drops buffer writes).
 
-   The environment's branch rule decides where the workflow file comes from, not what is built, so any `ref` can still be proposed. The write job also refuses to run outside the default branch.
-3. Add the callers and put the key's public key in their `proposer:` (distributor's [`program-buffer.yml`](https://github.com/marinade-finance/distributor/blob/main/.github/workflows/program-buffer.yml) is the example). Both callers pass `secrets: inherit` (without it `write` gets no key) and share one `concurrency` group. Pin the reusable workflow by commit SHA: it handles a funded key.
+   The environments' branch rule decides where the workflow file comes from, not what is built, so any `ref` can still be proposed. The write job also refuses to run outside the default branch.
+3. Add the callers and put the key's public key in their `proposer:` (distributor's [`program-buffer.yml`](https://github.com/marinade-finance/distributor/blob/main/.github/workflows/program-buffer.yml) is the example). Both callers pass `secrets: inherit` (without it `write` gets no key) and share one `concurrency` group. `secrets: inherit` hands the called workflow every secret the caller can see, so pin it by commit SHA: it handles a funded key.
 
 ```yaml
 jobs:

@@ -17,7 +17,7 @@ on:
         required: true
         type: string
       environment:
-        description: Environment holding PROGRAM_BUFFER_KEYPAIR.
+        description: Prefix of the gated environments; the close runs in <prefix>-refund.
         required: false
         default: program-buffer
         type: string
@@ -41,7 +41,7 @@ jobs:
   close:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
-    environment: ${{ inputs.environment }}
+    environment: ${{ format('{0}-refund', inputs.environment) }}
     container:
       image: ${{ inputs.cli-image }}
     env:
