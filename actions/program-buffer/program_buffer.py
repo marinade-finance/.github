@@ -166,12 +166,36 @@ def sol(lamports: int) -> str:
 
 
 
+# Methods whose config takes minContextSlot: after a confirmed transaction, a load-balanced RPC must not
+# answer from a node that has not reached its slot (-32016 is retried below).
+MIN_CONTEXT_SLOT_METHODS = {"getAccountInfo", "getBalance", "getLatestBlockhash", "getProgramAccounts",
+                            "getMultipleAccounts", "sendTransaction", "simulateTransaction"}
+
+
 class Rpc:
     def __init__(self, url: str):
         self.url = url
+        # the job's steps are separate processes: the slot they must read at is kept in the job's temp dir
+        temp = os.environ.get("RUNNER_TEMP")
+        self.slot_file = Path(temp) / "program-buffer-min-slot" if temp else None
+        self.min_slot = 0
+        if self.slot_file and self.slot_file.is_file():
+            self.min_slot = int(self.slot_file.read_text().strip() or 0)
+
+    def saw_slot(self, slot: int):
+        if slot > self.min_slot:
+            self.min_slot = slot
+            if self.slot_file:
+                self.slot_file.write_text(f"{slot}\n")
 
     def call(self, method: str, params: list | None = None, attempts: int = 6):
-        body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": method, "params": params or []}).encode()
+        params = list(params or [])
+        if self.min_slot and method in MIN_CONTEXT_SLOT_METHODS:
+            if params and isinstance(params[-1], dict):
+                params[-1] = {**params[-1], "minContextSlot": self.min_slot}
+            else:
+                params.append({"minContextSlot": self.min_slot})
+        body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}).encode()
         delay = 1.0
         for attempt in range(attempts):
             try:
@@ -558,6 +582,7 @@ def send_and_confirm(rpc: Rpc, payer: Keypair, ixs: list[Ix], extra_signers: tup
     all_ixs = budget + ixs
     keypairs = {kp.pubkey: kp for kp in (payer, *extra_signers)}
     sent: list[str] = []
+    instruction_retried = False
     for attempt in range(attempts):
         latest = rpc.call("getLatestBlockhash", [{"commitment": "confirmed"}])["value"]
         message, signer_keys = compile_message(payer.pubkey, all_ixs, latest["blockhash"])
@@ -581,7 +606,8 @@ def send_and_confirm(rpc: Rpc, payer: Keypair, ixs: list[Ix], extra_signers: tup
             err = (e.error.get("data") or {}).get("err") if isinstance(e.error.get("data"), dict) else None
             transient = (err is None or err in ("BlockhashNotFound", "AccountNotFound")
                          or "Blockhash not found" in str(e))
-            lagging = isinstance(err, dict) and "InstructionError" in err and attempt == 0
+            lagging = isinstance(err, dict) and "InstructionError" in err and not instruction_retried
+            instruction_retried = instruction_retried or lagging
             if (transient or lagging) and attempt < attempts - 1:
                 log(f"{label}: preflight failed (attempt {attempt + 1}/{attempts}), retrying: {e}")
                 sent.pop()
@@ -599,6 +625,8 @@ def send_and_confirm(rpc: Rpc, payer: Keypair, ixs: list[Ix], extra_signers: tup
                     raise Failure(f"{label}: transaction {sig} failed: {status['err']}")
                 if status.get("confirmationStatus") in ("confirmed", "finalized"):
                     log(f"{label}: confirmed {sig}")
+                    if status.get("slot"):
+                        rpc.saw_slot(status["slot"])
                     return sig
             height = rpc.call("getBlockHeight", [{"commitment": "confirmed"}])
             if height > deadline_height:
