@@ -61,6 +61,7 @@ CPI_GROWTH_LIMIT = 10_240
 MAX_ACCOUNT_SIZE = 10 * 1024 * 1024
 
 PM_WRITE_CHUNK = 900
+CLOSE_FEE_RESERVE = 500_000  # lamports the sweep leaves while buffers are open: fees of a later close
 BPF_WRITE_CHUNK = 1000
 LAMPORTS_PER_SIGNATURE = 5000
 COMPUTE_UNIT_LIMIT = 200_000
@@ -222,8 +223,11 @@ class Rpc:
 class RpcError(Failure):
     def __init__(self, method: str, error: dict):
         self.error = error
-        logs = (error.get("data") or {}).get("logs") if isinstance(error.get("data"), dict) else None
+        data = error.get("data") if isinstance(error.get("data"), dict) else {}
+        logs = data.get("logs")
         detail = f"RPC {method}: {error.get('message')}"
+        if data.get("err") is not None:
+            detail += f" ({json.dumps(data['err'])})"
         if logs:
             detail += "\n  " + "\n  ".join(logs)
         super().__init__(detail)
@@ -571,10 +575,12 @@ def send_and_confirm(rpc: Rpc, payer: Keypair, ixs: list[Ix], extra_signers: tup
             rpc.call("sendTransaction", [encoded, {"encoding": "base64", "preflightCommitment": "confirmed",
                                                   "maxRetries": 0}])
         except RpcError as e:
-            if "Blockhash not found" in str(e) and attempt < attempts - 1:
-                log(f"{label}: blockhash not found yet, retrying")
+            # A load-balanced RPC can simulate on a node that has not seen the blockhash or the previous
+            # transaction yet; the instructions are safe to retry, so a lasting error repeats and is raised.
+            if attempt < attempts - 1:
+                log(f"{label}: preflight failed (attempt {attempt + 1}/{attempts}), retrying: {e}")
                 sent.pop()
-                time.sleep(2)
+                time.sleep(2 * (attempt + 1))
                 continue
             raise
         deadline_height = latest["lastValidBlockHeight"]
@@ -1237,13 +1243,22 @@ def cmd_close_buffers(args):
     buffers = find_buffers(rpc, payer.pubkey)
     if not buffers:
         log(f"no buffers with authority {payer.pubkey}")
+    failed = []
     for b in buffers:
         ix = (ix_bpf_close_buffer(b["pubkey"], args.refund_to, payer.pubkey) if b["kind"] == "bpf"
               else ix_pm_close(b["pubkey"], payer.pubkey, args.refund_to))
-        send_and_confirm(rpc, payer, [ix], (), args.compute_unit_price,
-                         f"close {b['kind']} buffer {b['pubkey']} ({sol(b['lamports'])} SOL)")
-    summary(f"Closed {len(buffers)} buffer(s) of `{payer.pubkey}`, rent to `{args.refund_to}`: "
-            + (", ".join(f"`{b['pubkey']}` ({b['kind']}, {sol(b['lamports'])} SOL)" for b in buffers) or "none"))
+        try:
+            send_and_confirm(rpc, payer, [ix], (), args.compute_unit_price,
+                             f"close {b['kind']} buffer {b['pubkey']} ({sol(b['lamports'])} SOL)")
+        except Failure as e:
+            log(f"close {b['pubkey']}: {e}")
+            failed.append(b)
+    closed = [b for b in buffers if b not in failed]
+    summary(f"Closed {len(closed)} buffer(s) of `{payer.pubkey}`, rent to `{args.refund_to}`: "
+            + (", ".join(f"`{b['pubkey']}` ({b['kind']}, {sol(b['lamports'])} SOL)" for b in closed) or "none"))
+    if failed:
+        raise Failure(f"{len(failed)} buffer(s) still open: {', '.join(b['pubkey'] for b in failed)}; "
+                      "run Program buffer close")
 
 
 def cmd_sweep(args):
@@ -1251,7 +1266,12 @@ def cmd_sweep(args):
     rpc = Rpc(args.rpc)
     payer = Keypair.load(args.keypair)
     balance = rpc.balance(payer.pubkey)
-    amount = balance - LAMPORTS_PER_SIGNATURE
+    open_buffers = find_buffers(rpc, payer.pubkey)
+    # while a buffer is still open, keep the fees of the Program buffer close run that closes it
+    reserve = CLOSE_FEE_RESERVE if open_buffers else 0
+    if reserve:
+        log(f"{len(open_buffers)} buffer(s) still open; keeping {sol(reserve)} SOL for Program buffer close")
+    amount = balance - LAMPORTS_PER_SIGNATURE - reserve
     if amount <= 0:
         log(f"proposer {payer.pubkey} holds {sol(balance)} SOL, nothing to sweep")
         return
@@ -1589,7 +1609,9 @@ def cmd_report(args):
     anchor = onchain.get("anchor_idl") or {}
     if settings.get("close-anchor-idl") == "true" and anchor.get("exists"):
         lines += [f"Anchor IDL account `{anchor['address']}` ({sol(anchor.get('lamports', 0))} SOL): closed first "
-                  "in the proposal, by the deployed program, rent to the upgrade authority.", ""]
+                  "in the proposal, by the deployed program, rent to the upgrade authority. From then on "
+                  "`anchor idl fetch` finds nothing; the IDL is read with "
+                  f"`npx @solana-program/program-metadata fetch idl {plan['program']}`.", ""]
     if args.idl_compare and Path(args.idl_compare).is_file():
         lines += idl_comparison_section(read_json(args.idl_compare), Path(args.idl_compare).parent)
     top = lines.index("| Setting | Value | From |")
