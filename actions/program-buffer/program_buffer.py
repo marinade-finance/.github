@@ -576,8 +576,13 @@ def send_and_confirm(rpc: Rpc, payer: Keypair, ixs: list[Ix], extra_signers: tup
                                                   "maxRetries": 0}])
         except RpcError as e:
             # A load-balanced RPC can simulate on a node that has not seen the blockhash or the previous
-            # transaction yet; the instructions are safe to retry, so a lasting error repeats and is raised.
-            if attempt < attempts - 1:
+            # transaction yet. Retry what that can cause; an instruction error once, in case the node lagged
+            # behind the previous transaction; anything else (insufficient funds, ...) is raised at once.
+            err = (e.error.get("data") or {}).get("err") if isinstance(e.error.get("data"), dict) else None
+            transient = (err is None or err in ("BlockhashNotFound", "AccountNotFound")
+                         or "Blockhash not found" in str(e))
+            lagging = isinstance(err, dict) and "InstructionError" in err and attempt == 0
+            if (transient or lagging) and attempt < attempts - 1:
                 log(f"{label}: preflight failed (attempt {attempt + 1}/{attempts}), retrying: {e}")
                 sent.pop()
                 time.sleep(2 * (attempt + 1))
