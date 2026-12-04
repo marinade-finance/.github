@@ -1431,7 +1431,7 @@ def proposal_section(payloads: dict, gov: dict, refund_to: str, review: bool) ->
             lines += [f"- {entry['label']}", "", f"  ```text\n  {entry['base64']}\n  ```", ""]
     realm = gov.get("realm", "")
     txs = " ".join(f"--tx '{','.join(e['base64'] for e in group)}'" for group in payloads["upgrade"])
-    sha = next((part for part in Path(__file__).resolve().parts if re.fullmatch(r"[0-9a-f]{40}", part)), "main")
+    sha = next((part for part in Path(__file__).resolve().parts if re.fullmatch(r"[0-9a-f]{40}", part)), None)
     lines += [
         "### Voters (Realms)",
         "",
@@ -1439,8 +1439,8 @@ def proposal_section(payloads: dict, gov: dict, refund_to: str, review: bool) ->
         "the URL. Check it is exactly this run's before voting:",
         "",
         "```bash",
-        f"curl -sSfLO https://raw.githubusercontent.com/marinade-finance/.github/{sha}/actions/program-buffer/"
-        "program_buffer.py",
+        f"curl -sSfLO https://raw.githubusercontent.com/marinade-finance/.github/{sha or 'main'}/actions/"
+        "program-buffer/program_buffer.py" + ("" if sha else "   # UNPINNED: the caller does not pin a commit"),
         f"python3 -I program_buffer.py check-proposal --proposal <PROPOSAL> --governance {gov.get('governance', '')} "
         + txs,
         "```",
@@ -1578,17 +1578,21 @@ def cmd_check_proposal(args):
     """Compares a proposal's on-chain transactions with the expected InstructionData base64s."""
     rpc = Rpc(args.rpc)
     proposal = rpc.account(args.proposal)
-    if proposal is None or proposal["data"][0] != GOV_PROPOSAL_V2:
-        raise Failure(f"{args.proposal} is not an SPL Governance proposal")
+    if proposal is None or proposal["owner"] != args.governance_program or proposal["data"][0] != GOV_PROPOSAL_V2:
+        raise Failure(f"{args.proposal} is not a proposal of the governance program {args.governance_program}")
     governance = b58encode(proposal["data"][1:33])
-    print(f"proposal {args.proposal}, governance {governance} (owner {proposal['owner']})")
+    governance_account = rpc.account(governance)
+    if governance_account is None or governance_account["owner"] != args.governance_program:
+        raise Failure(f"governance {governance} is not owned by {args.governance_program}")
+    print(f"proposal {args.proposal}, governance {governance}")
     ok = not args.governance or governance == args.governance
     if not ok:
         print(f"MISMATCH: expected governance {args.governance}")
-    result = rpc.call("getProgramAccounts", [proposal["owner"], {"encoding": "base64", "filters": [
+    result = rpc.call("getProgramAccounts", [args.governance_program, {"encoding": "base64", "filters": [
         {"memcmp": {"offset": 0, "bytes": b58encode(bytes([GOV_PROPOSAL_TRANSACTION_V2]))}},
         {"memcmp": {"offset": 1, "bytes": args.proposal}}]}])
-    onchain = sorted((base64.b64decode(a["account"]["data"][0]) for a in result), key=lambda raw: raw[33:36])
+    onchain = sorted((base64.b64decode(a["account"]["data"][0]) for a in result),
+                     key=lambda raw: (raw[33], int.from_bytes(raw[34:36], "little")))
     expected = [group.split(",") for group in args.tx]
     if len(onchain) != len(expected):
         ok = False
@@ -1728,6 +1732,7 @@ def main(argv=None):
     c.add_argument("--rpc", default="https://api.mainnet-beta.solana.com")
     c.add_argument("--proposal", required=True)
     c.add_argument("--governance", default="")
+    c.add_argument("--governance-program", default=SPL_GOVERNANCE)
     c.add_argument("--tx", action="append", default=[], help="one transaction: its base64s, comma-separated")
 
     c = command("decode", cmd_decode)
