@@ -63,7 +63,7 @@ on:
         default: ""
         type: string
       cargo-args:
-        description: Arguments after `--` of solana-verify build; `{commit}` and `{commit_short}` (7 chars) are substituted.
+        description: Arguments after `--` of solana-verify build; `{commit}`, `{commit_short}` (7 chars) and `{version}` (the library crate version) are substituted.
         required: false
         default: ""
         type: string

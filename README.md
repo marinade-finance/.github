@@ -297,7 +297,7 @@ jobs:
 | `library-name` | — | Crate `[lib]` name |
 | `base-image` | derived from `Cargo.lock`'s `solana-program` | Verifiable build image |
 | `solana-verify-version` | `0.4.15` | A bump can change the hash |
-| `cargo-args` | — | After `--` of `solana-verify build`; `{commit}` and `{commit_short}` (7 characters) are substituted, e.g. `--config env.GIT_REV='{commit_short}'` |
+| `cargo-args` | — | After `--` of `solana-verify build`; `{commit}`, `{commit_short}` (7 characters) and `{version}` (the library crate's `[package] version`) are substituted, e.g. `--config "env.GIT_REV='{commit_short}'"` |
 | `idl` | `none` | `anchor` runs `anchor idl build` in `anchor-image`; a path takes a committed IDL JSON |
 | `anchor-image` | `solanafoundation/anchor:v<Anchor.toml anchor_version>` | Image for `anchor idl build` |
 | `idl-rust-toolchain` | the image's `nightly` (anchor 0.31.1: 1.88.0-nightly of 2025-04-19) | Toolchain of `anchor idl build`, which needs a nightly; set a dated one when `Cargo.lock` needs a newer Rust |

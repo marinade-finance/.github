@@ -180,7 +180,8 @@ class Rpc:
         self.slot_file = Path(temp) / "program-buffer-min-slot" if temp else None
         self.min_slot = 0
         if self.slot_file and self.slot_file.is_file():
-            self.min_slot = int(self.slot_file.read_text().strip() or 0)
+            text = self.slot_file.read_text().strip()
+            self.min_slot = int(text) if text.isdigit() else 0
 
     def saw_slot(self, slot: int):
         if slot > self.min_slot:
@@ -214,6 +215,9 @@ class Rpc:
                     time.sleep(delay)
                     delay *= 2
                     continue
+                if err.get("code") == -32016:
+                    raise RpcError(method, err, f"the RPC node is still behind slot {self.min_slot}, where this "
+                                                f"job's last transaction confirmed; re-run, or use another RPC")
                 raise RpcError(method, err)
             return reply["result"]
         raise Failure(f"RPC {method} failed")
@@ -245,13 +249,15 @@ class Rpc:
 
 
 class RpcError(Failure):
-    def __init__(self, method: str, error: dict):
+    def __init__(self, method: str, error: dict, hint: str = ""):
         self.error = error
         data = error.get("data") if isinstance(error.get("data"), dict) else {}
         logs = data.get("logs")
         detail = f"RPC {method}: {error.get('message')}"
         if data.get("err") is not None:
             detail += f" ({json.dumps(data['err'])})"
+        if hint:
+            detail += f": {hint}"
         if logs:
             detail += "\n  " + "\n  ".join(logs)
         super().__init__(detail)
@@ -804,6 +810,34 @@ SETTING_KEYS = ("library-name", "base-image", "solana-verify-version", "cargo-ar
                 "idl-rust-toolchain", "idl-committed", "close-anchor-idl")
 
 
+def crate_version(workspace: Path, library: str) -> str:
+    """[package] version of the crate whose library is `library` ([lib] name, else the package name)."""
+    listed = subprocess.run(["git", "-C", str(workspace), "ls-files", "*Cargo.toml"], check=True,
+                            capture_output=True, text=True).stdout.split()
+    root = workspace / "Cargo.toml"
+    shared = None
+    if root.is_file():
+        shared = tomllib.loads(root.read_text()).get("workspace", {}).get("package", {}).get("version")
+    found = []
+    for rel in listed:
+        try:
+            manifest = tomllib.loads((workspace / rel).read_text())
+        except (OSError, tomllib.TOMLDecodeError):
+            continue
+        package = manifest.get("package")
+        if not isinstance(package, dict) or "name" not in package:
+            continue
+        if (manifest.get("lib", {}).get("name") or package["name"].replace("-", "_")) != library:
+            continue
+        version = package.get("version")
+        if isinstance(version, dict) and version.get("workspace"):
+            version = shared
+        found.append((rel, version))
+    if len(found) != 1 or not isinstance(found[0][1], str):
+        raise Failure(f"cargo-args uses {{version}}: no single crate with library {library} and a version: {found}")
+    return found[0][1]
+
+
 def cmd_settings(args):
     """Merges the settings file at the built commit over the caller's defaults."""
     workspace = Path(args.workspace)
@@ -853,6 +887,8 @@ def cmd_settings(args):
         raise Failure(f"idl-rust-toolchain {resolved['idl-rust-toolchain']!r} is not a rustup toolchain name")
 
     cargo_args = resolved["cargo-args"].replace("{commit}", commit).replace("{commit_short}", commit[:7])
+    if "{version}" in cargo_args:
+        cargo_args = cargo_args.replace("{version}", crate_version(workspace, resolved["library-name"]))
     try:
         cargo_argv = shlex.split(cargo_args)
     except ValueError as e:
