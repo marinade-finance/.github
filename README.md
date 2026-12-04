@@ -299,7 +299,7 @@ jobs:
 | `solana-verify-version` | `0.4.15` | A bump can change the hash |
 | `cargo-args` | — | After `--` of `solana-verify build`; `{commit}`, `{commit_short}` (7 characters) and `{version}` (the library crate's `[package] version`) are substituted, e.g. `--config "env.GIT_REV='{commit_short}'"` |
 | `idl` | `none` | `anchor` runs `anchor idl build` in `anchor-image`; a path takes a committed IDL JSON |
-| `anchor-image` | `solanafoundation/anchor:v<Anchor.toml anchor_version>` | Image for `anchor idl build` |
+| `anchor-image` | `solanafoundation/anchor:v<Anchor.toml anchor_version>`; `quay.io/ottersec/anchor` from Anchor 1 (Docker Hub stops at v1.0.0) | Image for `anchor idl build` |
 | `idl-rust-toolchain` | the image's `nightly` (anchor 0.31.1: 1.88.0-nightly of 2025-04-19) | Toolchain of `anchor idl build`, which needs a nightly; set a dated one when `Cargo.lock` needs a newer Rust |
 | `idl-committed` | — | An IDL the repository keeps; the run compares it with the generated one |
 | `close-anchor-idl` | `false` | `true` closes the program's legacy Anchor IDL account (`anchor:idl`, owned by the upgrade authority) in the proposal, before the upgrade, so the deployed program runs Anchor's `IdlCloseAccount`; the Program Metadata IDL replaces it |

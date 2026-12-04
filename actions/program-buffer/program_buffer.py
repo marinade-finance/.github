@@ -877,7 +877,8 @@ def cmd_settings(args):
         anchor = tomllib.loads((workspace / "Anchor.toml").read_text()).get("toolchain", {}).get("anchor_version")
         if not anchor:
             raise Failure("idl = 'anchor' needs Anchor.toml [toolchain] anchor_version or anchor-image")
-        resolved["anchor-image"] = f"solanafoundation/anchor:v{anchor}"
+        registry = "quay.io/ottersec/anchor" if int(anchor.split(".")[0]) >= 1 else "solanafoundation/anchor"
+        resolved["anchor-image"] = f"{registry}:v{anchor}"
     resolved["idl"] = idl
     close = resolved["close-anchor-idl"].strip().lower()
     if close not in ("", "true", "false"):

@@ -73,7 +73,7 @@ on:
         default: ""
         type: string
       anchor-image:
-        description: Image for anchor idl build; derived from Anchor.toml [toolchain] anchor_version when empty.
+        description: Image for anchor idl build; derived from Anchor.toml [toolchain] anchor_version when empty (quay.io/ottersec/anchor from Anchor 1).
         required: false
         default: ""
         type: string
