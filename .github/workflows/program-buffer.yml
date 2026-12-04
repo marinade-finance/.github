@@ -91,6 +91,13 @@ on:
         required: false
         default: ""
         type: string
+      verified-build:
+        description: >-
+          Add the explorer's verified-build record (otter-verify), signed by the upgrade authority, to the
+          proposal. Only for a public repository: the verifier clones it.
+        required: false
+        default: false
+        type: boolean
       environment:
         description: >-
           Prefix of the three gated environments, <prefix>-write, <prefix>-handoff and <prefix>-refund,
@@ -465,12 +472,14 @@ jobs:
           BUFFER: ${{ steps.buffer.outputs.buffer }}
           IDL_BUFFER: ${{ steps.idl.outputs.idl-buffer }}
           GOVERNANCE: ${{ inputs.governance }}
+          VERIFIED_BUILD: ${{ inputs.verified-build }}
         run: |
           set -euo pipefail
           run_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          vb=(); if [[ "$VERIFIED_BUILD" == true ]]; then vb=(--verified-build); fi
           python3 -I "$PB" proposal --plan pb/plan.json --onchain pb/onchain.json --settings pb/settings.json \
             --program-buffer "$BUFFER" --idl-buffer "$IDL_BUFFER" --refund-to "$REFUND_TO" \
-            --governance "$GOVERNANCE" --repository "$GITHUB_REPOSITORY" --run-url "$run_url" --out-dir review
+            --governance "$GOVERNANCE" --repository "$GITHUB_REPOSITORY" --run-url "$run_url" --out-dir review "${vb[@]}"
           python3 -I "$PB" report --stage review --idl-compare pb/idl-compare.json \
             --settings pb/settings.json --plan pb/plan.json \
             --onchain pb/onchain.json --program-buffer "$BUFFER" --idl-buffer "$IDL_BUFFER" --refund-to "$REFUND_TO" \
@@ -566,12 +575,14 @@ jobs:
         env:
           PB: ${{ steps.tools.outputs.script }}
           GOVERNANCE: ${{ inputs.governance }}
+          VERIFIED_BUILD: ${{ inputs.verified-build }}
         run: |
           set -euo pipefail
           run_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          vb=(); if [[ "$VERIFIED_BUILD" == true ]]; then vb=(--verified-build); fi
           python3 -I "$PB" proposal --plan pb/plan.json --onchain pb/onchain.json --settings pb/settings.json \
             --program-buffer "$BUFFER" --idl-buffer "$IDL_BUFFER" --refund-to "$REFUND_TO" \
-            --governance "$GOVERNANCE" --repository "$GITHUB_REPOSITORY" --run-url "$run_url" --out-dir proposal
+            --governance "$GOVERNANCE" --repository "$GITHUB_REPOSITORY" --run-url "$run_url" --out-dir proposal "${vb[@]}"
           python3 -I "$PB" report --stage proposal --idl-compare pb/idl-compare.json \
             --settings pb/settings.json --plan pb/plan.json \
             --onchain pb/onchain.json --program-buffer "$BUFFER" --idl-buffer "$IDL_BUFFER" --refund-to "$REFUND_TO" \

@@ -245,6 +245,7 @@ The proposal's transactions are, in order:
 
 1. Program data extensions, only when the build outgrows the program data and the cluster has `ExtendProgramChecked` (see below).
 2. BPF loader `Upgrade`, with the buffer lamports going to `refund-to`.
+   With `verified-build: true` (public repositories only: the verifier clones the repository), the next transaction writes the explorer's verified-build record ([otter-verify](https://github.com/otter-sec/otter-verify)), signed and paid for by the upgrade authority, a native treasury. After execution, `solana-verify remote submit-job --program-id <PROGRAM> --uploader <TREASURY>` queues the verification.
 3. IDL allocate and extends.
 4. IDL write from the buffer, initialize (or set-data on an existing IDL), and close the IDL buffer to `refund-to`.
 

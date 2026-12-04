@@ -31,6 +31,9 @@ BPF_LOADER_UPGRADEABLE = "BPFLoaderUpgradeab1e11111111111111111111111"
 PROGRAM_METADATA = "ProgM6JCCvbYkfKqJYHePx4xxSUSqJp7rh8Lyv7nk7S"
 SPL_GOVERNANCE = "GovMaiHfpVPw8BAM1mbdzgmSZYDw2tdP32J2fapoQoYs"
 SYSVAR_RENT = "SysvarRent111111111111111111111111111111111"
+OTTER_VERIFY = "verifycLy8mB96wd9wqq3WDXQwM4oU6r42Th37Db9fC"  # the explorer's verified-build records
+OTTER_VERIFY_INITIALIZE = bytes([175, 175, 109, 31, 13, 152, 155, 237])
+OTTER_VERIFY_UPDATE = bytes([219, 200, 88, 176, 158, 63, 253, 127])
 SYSVAR_CLOCK = "SysvarC1ock11111111111111111111111111111111"
 
 BPF_BUFFER_HEADER = 37  # u32 tag, Option<Pubkey> authority
@@ -278,6 +281,26 @@ def ix_bpf_upgrade(program: str, buffer: str, spill: str, authority: str) -> Ix:
                 ro(SYSVAR_CLOCK), signer(authority))
     return Ix(BPF_LOADER_UPGRADEABLE, accounts, struct.pack("<I", 3),
               f"BPF loader Upgrade {program} from buffer {buffer}, buffer lamports to {spill}")
+
+
+def otter_verify_address(program: str, uploader: str) -> str:
+    return find_pda([b"otter_verify", pubkey_bytes(uploader), pubkey_bytes(program)], OTTER_VERIFY)
+
+
+def ix_otter_verify(program: str, uploader: str, exists: bool, version: str, git_url: str, commit: str,
+                    args: list[str], deploy_slot: int) -> Ix:
+    """The build record the explorer's verified-build tab trusts when the upgrade authority signs it, as
+    solana-verify export-pda-tx composes it. The uploader pays its rent, so it must be a system account."""
+    def string(value: str) -> bytes:
+        return struct.pack("<I", len(value.encode())) + value.encode()
+    params = (string(version) + string(git_url) + string(commit) + struct.pack("<I", len(args))
+              + b"".join(string(a) for a in args) + struct.pack("<Q", deploy_slot))
+    accounts = (rw(otter_verify_address(program, uploader)), signer(uploader, writable=True), ro(program),
+                ro(SYSTEM_PROGRAM))
+    data = (OTTER_VERIFY_UPDATE if exists else OTTER_VERIFY_INITIALIZE) + params
+    return Ix(OTTER_VERIFY, accounts, data,
+              f"otter-verify {'update' if exists else 'initialize'} the verified-build record of {program}: "
+              f"{git_url} at {commit}, solana-verify {version} {shlex.join(args)}")
 
 
 def ix_bpf_set_buffer_authority(buffer: str, authority: str, new_authority: str) -> Ix:
@@ -963,6 +986,10 @@ def cmd_onchain(args):
     else:
         raise Failure("--governance or --upgrade-authority is required")
     info["extend_program_checked"] = feature_active(rpc, FEATURE_EXTEND_PROGRAM_CHECKED)
+    record = otter_verify_address(args.program, info["signer"])
+    signer_account = rpc.account(info["signer"])
+    info["verified_build"] = {"address": record, "exists": rpc.account(record) is not None,
+                              "uploader_is_system": signer_account is None or signer_account["owner"] == SYSTEM_PROGRAM}
     metadata = canonical_metadata_address(args.program)
     entry = read_pm_account(rpc, metadata)
     info["idl"] = {"address": metadata, "exists": entry is not None}
@@ -1220,7 +1247,7 @@ def summary(markdown: str):
 
 
 def proposal_transactions(plan: dict, onchain: dict, program_buffer: str, idl_buffer: str | None,
-                          refund_to: str) -> tuple[list[list[Ix]], list[list[Ix]]]:
+                          refund_to: str, verified_build: Ix | None = None) -> tuple[list[list[Ix]], list[list[Ix]]]:
     """The proposal's transactions, and the abort proposal that closes the buffers instead."""
     # Each transaction grows an account by at most CPI_GROWTH_LIMIT; sizing comes first, and a
     # transaction executed out of order fails without effect.
@@ -1232,6 +1259,8 @@ def proposal_transactions(plan: dict, onchain: dict, program_buffer: str, idl_bu
     if extend and extend["mode"] == "proposal":
         transactions += [[ix_bpf_extend_checked(program, authority, n)] for n in extend["steps"]]
     transactions.append([ix_bpf_upgrade(program, program_buffer, refund_to, authority)])
+    if verified_build:
+        transactions.append([verified_build])
     abort = [ix_bpf_close_buffer(program_buffer, refund_to, authority)]
     idl = plan.get("idl")
     if idl_buffer and idl and idl["mode"] != "unchanged":
@@ -1290,7 +1319,17 @@ def cmd_proposal(args):
     settings = read_json(args.settings)
     if not is_pubkey(args.refund_to):
         raise Failure(f"refund-to {args.refund_to!r} is not a public key")
-    upgrade, abort = proposal_transactions(plan, onchain, args.program_buffer, args.idl_buffer, args.refund_to)
+    record = None
+    if args.verified_build:
+        vb = onchain.get("verified_build") or {}
+        if not vb.get("uploader_is_system"):
+            raise Failure(f"--verified-build: the upgrade authority {onchain['signer']} cannot pay the record's rent; "
+                          "only a native treasury (a system account) can")
+        record = ix_otter_verify(onchain["program"], onchain["signer"], vb.get("exists", False),
+                                 settings["solana-verify-version"], f"https://github.com/{args.repository}",
+                                 settings["commit"], settings["build-argv"][2:], onchain["last_deploy_slot"])
+    upgrade, abort = proposal_transactions(plan, onchain, args.program_buffer, args.idl_buffer, args.refund_to,
+                                           record)
     out = Path(args.out_dir)
     out.mkdir(parents=True, exist_ok=True)
     governance = onchain.get("governance", {}).get("governance", args.governance or onchain["signer"])
@@ -1395,7 +1434,8 @@ def verification_section(settings: dict, plan: dict, args, program_buffer: str |
     return lines
 
 
-def proposal_section(payloads: dict, gov: dict, refund_to: str, review: bool) -> list[str]:
+def proposal_section(payloads: dict, gov: dict, refund_to: str, review: bool, program: str = "",
+                     uploader: str = "") -> list[str]:
     artifact = "program-buffer-review" if review else "program-buffer-proposal"
     lines = [
         "## Proposal" + (" (create it only after the handoff)" if review else ""),
@@ -1448,6 +1488,15 @@ def proposal_section(payloads: dict, gov: dict, refund_to: str, review: bool) ->
         f"After the vote: *Execute* transactions 1 to {len(payloads['upgrade'])} in order.",
         "",
     ]
+    if any(e["label"].startswith("otter-verify") for g in payloads["upgrade"] for e in g):
+        lines += [
+            "Then queue the explorer's verification of the record (anyone can):",
+            "",
+            "```bash",
+            f"solana-verify remote submit-job --program-id {program} --uploader {uploader}",
+            "```",
+            "",
+        ]
     return lines
 
 
@@ -1540,10 +1589,10 @@ def cmd_report(args):
             "",
         ]
         lines += proposal_section(read_json(str(Path(args.out_dir) / "payloads.json")), gov, args.refund_to,
-                                  review=True)
+                                  review=True, program=plan["program"], uploader=authority)
     if args.stage == "proposal":
         lines += proposal_section(read_json(str(Path(args.out_dir) / "payloads.json")), gov, args.refund_to,
-                                  review=False)
+                                  review=False, program=plan["program"], uploader=authority)
     if action and action[0].startswith("## "):
         action += ["## Build", ""]
     lines[top:top] = action
@@ -1713,6 +1762,8 @@ def main(argv=None):
     c.add_argument("--repository", required=True)
     c.add_argument("--run-url", required=True)
     c.add_argument("--out-dir", required=True)
+    c.add_argument("--verified-build", action="store_true",
+                   help="add the explorer's verified-build record, signed by the upgrade authority")
 
     c = command("report", cmd_report)
     c.add_argument("--stage", choices=("build", "review", "proposal"), required=True)
