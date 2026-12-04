@@ -245,7 +245,7 @@ The proposal's transactions are, in order:
 
 1. Program data extensions, only when the build outgrows the program data and the cluster has `ExtendProgramChecked` (see below).
 2. BPF loader `Upgrade`, with the buffer lamports going to `refund-to`.
-   With `verified-build: true` (public repositories only: the verifier clones the repository), the next transaction writes the explorer's verified-build record ([otter-verify](https://github.com/otter-sec/otter-verify)), signed and paid for by the upgrade authority, a native treasury. After execution, `solana-verify remote submit-job --program-id <PROGRAM> --uploader <TREASURY>` queues the verification.
+   With `verified-build: true` (public repositories only: the verifier clones the repository), the next transaction writes the explorer's verified-build record ([otter-verify](https://github.com/otter-sec/otter-verify)), signed and paid for by the upgrade authority, a native treasury. After execution, `solana-verify remote submit-job --program-id <PROGRAM> --uploader <TREASURY>` queues the verification. The run reads whether the record exists when it builds, so of two proposals pending for one program, the later one's record transaction fails (initialize on an existing record); its upgrade transaction is separate and unaffected.
 3. IDL allocate and extends.
 4. IDL write from the buffer, initialize (or set-data on an existing IDL), and close the IDL buffer to `refund-to`.
 
@@ -302,6 +302,7 @@ jobs:
 | `anchor-image` | `solanafoundation/anchor:v<Anchor.toml anchor_version>` | Image for `anchor idl build` |
 | `idl-rust-toolchain` | the image's `nightly` (anchor 0.31.1: 1.88.0-nightly of 2025-04-19) | Toolchain of `anchor idl build`, which needs a nightly; set a dated one when `Cargo.lock` needs a newer Rust |
 | `idl-committed` | — | An IDL the repository keeps; the run compares it with the generated one |
+| `close-anchor-idl` | `false` | `true` closes the program's legacy Anchor IDL account (`anchor:idl`, owned by the upgrade authority) in the proposal, before the upgrade, so the deployed program runs Anchor's `IdlCloseAccount`; the Program Metadata IDL replaces it |
 
 The published IDL is the one generated from the built commit. When the repository also commits one (`idl-committed`), the run compares the two and raises a warning annotation if they differ. The summary then lists the instructions, accounts, types, events and errors that differ, plus the diff. The generated IDL is also compared with the IDL on chain, which shows voters what the proposal changes. The full diffs are in the build artifact (`idl-committed.diff`, `idl-onchain.diff`).
 

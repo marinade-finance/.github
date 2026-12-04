@@ -31,6 +31,8 @@ BPF_LOADER_UPGRADEABLE = "BPFLoaderUpgradeab1e11111111111111111111111"
 PROGRAM_METADATA = "ProgM6JCCvbYkfKqJYHePx4xxSUSqJp7rh8Lyv7nk7S"
 SPL_GOVERNANCE = "GovMaiHfpVPw8BAM1mbdzgmSZYDw2tdP32J2fapoQoYs"
 SYSVAR_RENT = "SysvarRent111111111111111111111111111111111"
+ANCHOR_IDL_IX_TAG = struct.pack("<Q", 0x0A69E9A778BCF440)  # anchor_lang::idl::IDL_IX_TAG
+ANCHOR_IDL_CLOSE = 5  # IdlInstruction::Close
 OTTER_VERIFY = "verifycLy8mB96wd9wqq3WDXQwM4oU6r42Th37Db9fC"  # the explorer's verified-build records
 OTTER_VERIFY_INITIALIZE = bytes([175, 175, 109, 31, 13, 152, 155, 237])
 OTTER_VERIFY_UPDATE = bytes([219, 200, 88, 176, 158, 63, 253, 127])
@@ -281,6 +283,19 @@ def ix_bpf_upgrade(program: str, buffer: str, spill: str, authority: str) -> Ix:
                 ro(SYSVAR_CLOCK), signer(authority))
     return Ix(BPF_LOADER_UPGRADEABLE, accounts, struct.pack("<I", 3),
               f"BPF loader Upgrade {program} from buffer {buffer}, buffer lamports to {spill}")
+
+
+def anchor_idl_address(program: str) -> str:
+    """The legacy Anchor IDL account: create_with_seed(find_program_address([]), "anchor:idl", program)."""
+    base = find_pda([], program)
+    return b58encode(hashlib.sha256(pubkey_bytes(base) + b"anchor:idl" + pubkey_bytes(program)).digest())
+
+
+def ix_anchor_idl_close(program: str, authority: str, destination: str) -> Ix:
+    """Anchor's built-in IdlCloseAccount, handled by the program itself (Anchor before 1.0)."""
+    idl = anchor_idl_address(program)
+    return Ix(program, (rw(idl), signer(authority), rw(destination)), ANCHOR_IDL_IX_TAG + bytes([ANCHOR_IDL_CLOSE]),
+              f"Anchor IdlCloseAccount {idl} of {program}, lamports to {destination}")
 
 
 def otter_verify_address(program: str, uploader: str) -> str:
@@ -747,7 +762,7 @@ def canonical_json(raw: bytes) -> str:
 
 
 SETTING_KEYS = ("library-name", "base-image", "solana-verify-version", "cargo-args", "idl", "anchor-image",
-                "idl-rust-toolchain", "idl-committed")
+                "idl-rust-toolchain", "idl-committed", "close-anchor-idl")
 
 
 def cmd_settings(args):
@@ -791,6 +806,10 @@ def cmd_settings(args):
             raise Failure("idl = 'anchor' needs Anchor.toml [toolchain] anchor_version or anchor-image")
         resolved["anchor-image"] = f"solanafoundation/anchor:v{anchor}"
     resolved["idl"] = idl
+    close = resolved["close-anchor-idl"].strip().lower()
+    if close not in ("", "true", "false"):
+        raise Failure(f"close-anchor-idl {resolved['close-anchor-idl']!r} must be true or false")
+    resolved["close-anchor-idl"] = "true" if close == "true" else ""
     if resolved["idl-rust-toolchain"] and not re.fullmatch(r"[A-Za-z0-9._-]+", resolved["idl-rust-toolchain"]):
         raise Failure(f"idl-rust-toolchain {resolved['idl-rust-toolchain']!r} is not a rustup toolchain name")
 
@@ -986,6 +1005,12 @@ def cmd_onchain(args):
     else:
         raise Failure("--governance or --upgrade-authority is required")
     info["extend_program_checked"] = feature_active(rpc, FEATURE_EXTEND_PROGRAM_CHECKED)
+    anchor_idl = anchor_idl_address(args.program)
+    anchor_account = rpc.account(anchor_idl)
+    info["anchor_idl"] = {"address": anchor_idl, "exists": anchor_account is not None}
+    if anchor_account is not None and anchor_account["owner"] == args.program:
+        info["anchor_idl"].update({"authority": b58encode(anchor_account["data"][8:40]),
+                                   "lamports": anchor_account["lamports"]})
     record = otter_verify_address(args.program, info["signer"])
     signer_account = rpc.account(info["signer"])
     info["verified_build"] = {"address": record, "exists": rpc.account(record) is not None,
@@ -1247,7 +1272,8 @@ def summary(markdown: str):
 
 
 def proposal_transactions(plan: dict, onchain: dict, program_buffer: str, idl_buffer: str | None,
-                          refund_to: str, verified_build: Ix | None = None) -> tuple[list[list[Ix]], list[list[Ix]]]:
+                          refund_to: str, verified_build: Ix | None = None,
+                          close_anchor_idl: Ix | None = None) -> tuple[list[list[Ix]], list[list[Ix]]]:
     """The proposal's transactions, and the abort proposal that closes the buffers instead."""
     # Each transaction grows an account by at most CPI_GROWTH_LIMIT; sizing comes first, and a
     # transaction executed out of order fails without effect.
@@ -1255,6 +1281,9 @@ def proposal_transactions(plan: dict, onchain: dict, program_buffer: str, idl_bu
     programdata = onchain["programdata"]
     authority = onchain["signer"]
     transactions: list[list[Ix]] = []
+    if close_anchor_idl:
+        # before the upgrade, so the deployed program, which still has Anchor's IDL instructions, runs it
+        transactions.append([close_anchor_idl])
     extend = plan.get("extend")
     if extend and extend["mode"] == "proposal":
         transactions += [[ix_bpf_extend_checked(program, authority, n)] for n in extend["steps"]]
@@ -1328,8 +1357,18 @@ def cmd_proposal(args):
         record = ix_otter_verify(onchain["program"], onchain["signer"], vb.get("exists", False),
                                  settings["solana-verify-version"], f"https://github.com/{args.repository}",
                                  settings["commit"], settings["build-argv"][2:], onchain["last_deploy_slot"])
+    close_idl = None
+    if settings.get("close-anchor-idl") == "true":
+        anchor = onchain.get("anchor_idl") or {}
+        if not anchor.get("exists"):
+            log(f"close-anchor-idl: {onchain['program']} has no Anchor IDL account; nothing to close")
+        elif anchor.get("authority") != onchain["signer"]:
+            raise Failure(f"close-anchor-idl: the Anchor IDL account {anchor['address']} belongs to "
+                          f"{anchor.get('authority')}, not the upgrade authority {onchain['signer']}")
+        else:
+            close_idl = ix_anchor_idl_close(onchain["program"], onchain["signer"], onchain["signer"])
     upgrade, abort = proposal_transactions(plan, onchain, args.program_buffer, args.idl_buffer, args.refund_to,
-                                           record)
+                                           record, close_idl)
     out = Path(args.out_dir)
     out.mkdir(parents=True, exist_ok=True)
     governance = onchain.get("governance", {}).get("governance", args.governance or onchain["signer"])
@@ -1547,6 +1586,10 @@ def cmd_report(args):
     if plan.get("idl"):
         idl = plan["idl"]
         lines += [f"IDL: {idl['mode']} `{idl['metadata']}` ({idl['bytes']} bytes).", ""]
+    anchor = onchain.get("anchor_idl") or {}
+    if settings.get("close-anchor-idl") == "true" and anchor.get("exists"):
+        lines += [f"Anchor IDL account `{anchor['address']}` ({sol(anchor.get('lamports', 0))} SOL): closed first "
+                  "in the proposal, by the deployed program, rent to the upgrade authority.", ""]
     if args.idl_compare and Path(args.idl_compare).is_file():
         lines += idl_comparison_section(read_json(args.idl_compare), Path(args.idl_compare).parent)
     top = lines.index("| Setting | Value | From |")
