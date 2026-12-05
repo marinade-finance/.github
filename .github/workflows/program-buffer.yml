@@ -487,6 +487,8 @@ jobs:
     env:
       RPC_URL: ${{ secrets.PROGRAM_BUFFER_RPC_URL || inputs.rpc-url }}
       PROGRAM_ID: ${{ inputs.program-id }}
+      # Anchor IDL buffers come only from a multisig or idl-account anchor caller; others skip scanning the program
+      ANCHOR_IDL_PROGRAM: ${{ (inputs.multisig != '' || inputs.idl-account == 'anchor') && inputs.program-id || '' }}
       PROPOSER: ${{ inputs.proposer }}
       REFUND_TO: ${{ inputs.refund-to }}
       EXECUTOR: ${{ inputs.executor }}
@@ -605,7 +607,7 @@ jobs:
           PB: ${{ steps.tools.outputs.script }}
         run: |
           python3 -I "$PB" close-buffers --rpc "$RPC_URL" --keypair "$RUNNER_TEMP/proposer.json" --refund-to "$REFUND_TO" \
-            --program "$PROGRAM_ID"
+            --program "$ANCHOR_IDL_PROGRAM"
 
       - name: Return the proposer's balance
         if: (failure() || cancelled()) && steps.key.outcome == 'success'
@@ -631,6 +633,8 @@ jobs:
     env:
       RPC_URL: ${{ secrets.PROGRAM_BUFFER_RPC_URL || inputs.rpc-url }}
       PROGRAM_ID: ${{ inputs.program-id }}
+      # Anchor IDL buffers come only from a multisig or idl-account anchor caller; others skip scanning the program
+      ANCHOR_IDL_PROGRAM: ${{ (inputs.multisig != '' || inputs.idl-account == 'anchor') && inputs.program-id || '' }}
       PROPOSER: ${{ inputs.proposer }}
       REFUND_TO: ${{ inputs.refund-to }}
       EXECUTOR: ${{ inputs.executor }}
@@ -713,7 +717,7 @@ jobs:
           PB: ${{ steps.tools.outputs.script }}
         run: |
           python3 -I "$PB" close-buffers --rpc "$RPC_URL" --keypair "$RUNNER_TEMP/proposer.json" --refund-to "$REFUND_TO" \
-            --program "$PROGRAM_ID"
+            --program "$ANCHOR_IDL_PROGRAM"
 
       - name: Return the proposer's balance
         if: always() && steps.key.outcome == 'success'
@@ -738,6 +742,8 @@ jobs:
     env:
       RPC_URL: ${{ secrets.PROGRAM_BUFFER_RPC_URL || inputs.rpc-url }}
       PROGRAM_ID: ${{ inputs.program-id }}
+      # Anchor IDL buffers come only from a multisig or idl-account anchor caller; others skip scanning the program
+      ANCHOR_IDL_PROGRAM: ${{ (inputs.multisig != '' || inputs.idl-account == 'anchor') && inputs.program-id || '' }}
       PROPOSER: ${{ inputs.proposer }}
       REFUND_TO: ${{ inputs.refund-to }}
     steps:
@@ -760,7 +766,7 @@ jobs:
           PB: ${{ steps.tools.outputs.script }}
         run: |
           python3 -I "$PB" close-buffers --rpc "$RPC_URL" --keypair "$RUNNER_TEMP/proposer.json" --refund-to "$REFUND_TO" \
-            --program "$PROGRAM_ID"
+            --program "$ANCHOR_IDL_PROGRAM"
 
       - name: Return the proposer's balance
         if: always() && steps.key.outcome == 'success'

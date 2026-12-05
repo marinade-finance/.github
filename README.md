@@ -304,6 +304,10 @@ Instead of `proposal.yaml`, the run writes `multisig.json`: the multisig, its pr
 
 With `verified-build`, the multisig signer pays the record's rent, so the handoff sends it what it lacks.
 
+At the handoff the proposer also prefunds what the IDL proposal's resize needs: the Anchor IDL account's extra rent and, for a resize in several steps, the IDL treasury's share. The plan counts these, and the signer's record rent, as spent: they stay on chain when the vote fails or the multisig never executes, unlike the buffers' rent, which the abort returns.
+
+Set `idl-account: anchor` on the caller, not only in the settings file: the cleanup of a failed run looks for Anchor IDL buffers only for a multisig caller or one with that input, so it never scans a large program's accounts in vain.
+
 The Program Metadata IDL needs several instructions in one transaction, which a multisig transaction cannot hold, so a multisig program publishes its IDL to its Anchor IDL account (`idl-account = anchor`). That account must exist already, owned by the `idl-governance` treasury. The IDL goes to its own proposal for `idl-governance`, `idl-proposal.yaml` (`idl-abort.yaml` closes the IDL buffers), executed after the upgrade. Anchor's `IdlResize` grows only an IDL account whose `data_len` is 0, by at most 10,000 bytes per call, and charges its authority `rent(new size) - lamports`, panicking when the account holds more, as one paid at the older, higher rent does. So when the IDL outgrows the account, the write job also creates an empty IDL buffer; the proposal sets it on the account, resizes it (to at least the size its lamports pay for) and then sets the new IDL. The handoff prefunds the account to the rent of the first step; further steps take their rent from the treasury, which the handoff funds. With one step, the IDL account never reads empty between transactions.
 
 ### Build settings
