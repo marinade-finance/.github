@@ -295,11 +295,11 @@ jobs:
 | Key | Default | Purpose |
 | --- | --- | --- |
 | `library-name` | — | Crate `[lib]` name |
-| `base-image` | derived from `Cargo.lock`'s `solana-program` | Verifiable build image |
+| `base-image` | derived from `Cargo.lock`'s `solana-program` | Verifiable build image. The run records the digest it pulled; the review's rebuild command and the verified-build record use that digest, so a retagged image cannot change what voters rebuild |
 | `solana-verify-version` | `0.4.15` | A bump can change the hash |
 | `cargo-args` | — | After `--` of `solana-verify build`; `{commit}`, `{commit_short}` (7 characters) and `{version}` (the library crate's `[package] version`) are substituted, e.g. `--config "env.GIT_REV='{commit_short}'"` |
 | `idl` | `none` | `anchor` runs `anchor idl build` in `anchor-image`; a path takes a committed IDL JSON |
-| `anchor-image` | `solanafoundation/anchor:v<Anchor.toml anchor_version>`; `quay.io/ottersec/anchor` from Anchor 1 (Docker Hub stops at v1.0.0) | Image for `anchor idl build` |
+| `anchor-image` | `solanafoundation/anchor:v<Anchor.toml anchor_version>`; `quay.io/ottersec/anchor` from Anchor 1 (Docker Hub stops at v1.0.0) | Image for `anchor idl build`; its pulled digest goes into the review's IDL command |
 | `idl-rust-toolchain` | the image's `nightly` (anchor 0.31.1: 1.88.0-nightly of 2025-04-19) | Toolchain of `anchor idl build`, which needs a nightly; set a dated one when `Cargo.lock` needs a newer Rust |
 | `idl-committed` | — | An IDL the repository keeps; the run compares it with the generated one |
 | `close-anchor-idl` | `false` | `true` closes the program's legacy Anchor IDL account (`anchor:idl`, owned by the upgrade authority) in the proposal, before the upgrade, so the deployed program runs Anchor's `IdlCloseAccount`; the Program Metadata IDL replaces it |

@@ -22,9 +22,9 @@ on:
         default: program-buffer
         type: string
       cli-image:
-        description: Image providing the Solana CLI.
+        description: Image providing the Solana CLI, by digest (solana-verifiable-build 4.0.3).
         required: false
-        default: solanafoundation/solana-verifiable-build:4.0.3
+        default: solanafoundation/solana-verifiable-build@sha256:588d0c6f45c2faa4456c7b8279897d8af8c6cd17e9613bb8ddf622a820039eb2
         type: string
       rpc-url:
         description: Mainnet RPC; the PROGRAM_BUFFER_RPC_URL environment secret takes precedence.

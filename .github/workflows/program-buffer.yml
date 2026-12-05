@@ -106,9 +106,11 @@ on:
         default: program-buffer
         type: string
       cli-image:
-        description: Image providing the Solana CLI for the write job.
+        description: >-
+          Image providing the Solana CLI for the jobs that hold the proposer key; by digest, so no retag
+          changes it (solana-verifiable-build 4.0.3).
         required: false
-        default: solanafoundation/solana-verifiable-build:4.0.3
+        default: solanafoundation/solana-verifiable-build@sha256:588d0c6f45c2faa4456c7b8279897d8af8c6cd17e9613bb8ddf622a820039eb2
         type: string
       rpc-url:
         description: Mainnet RPC for reads; the write job prefers the PROGRAM_BUFFER_RPC_URL environment secret.
@@ -210,8 +212,10 @@ jobs:
         shell: bash
         env:
           IMAGE: ${{ steps.settings.outputs.base-image }}
+          PB: ${{ steps.tools.outputs.script }}
         run: |
           docker pull "$IMAGE" || { echo "::error::Cannot pull '$IMAGE': set base-image to a published tag"; exit 1; }
+          python3 -I "$PB" record-digest --settings pb/settings.json --key base-image --image "$IMAGE"
 
       - uses: dtolnay/rust-toolchain@3c5f7ea28cd621ae0bf5283f0e981fb97b8a7af9 # master
         with:
@@ -303,8 +307,10 @@ jobs:
         shell: bash
         env:
           IMAGE: ${{ steps.settings.outputs.anchor-image }}
+          PB: ${{ steps.tools.outputs.script }}
         run: |
           docker pull "$IMAGE" || { echo "::error::Cannot pull '$IMAGE': set anchor-image to a published tag"; exit 1; }
+          python3 -I "$PB" record-digest --settings pb/idl/image-digests.json --key anchor-image --image "$IMAGE"
 
       - name: IDL
         shell: bash
@@ -366,6 +372,15 @@ jobs:
             echo "::error::build compiled $built, idl generated $idl: '$REF' moved during the run; start a new run with ref set to a commit"
             exit 1
           }
+
+      - name: Image digests
+        shell: bash
+        env:
+          PB: ${{ steps.tools.outputs.script }}
+        run: |
+          if [[ -f pb/image-digests.json ]]; then
+            python3 -I "$PB" record-digest --settings pb/settings.json --merge pb/image-digests.json
+          fi
 
       - name: Funding plan
         id: plan

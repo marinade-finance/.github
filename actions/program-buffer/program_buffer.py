@@ -923,13 +923,49 @@ def cmd_build(args):
     subprocess.run(settings["build-argv"], cwd=args.workspace, check=True)
 
 
+def image_digest(image: str) -> str:
+    """The pulled image as name@sha256:..., a reference no retag can move."""
+    if "@sha256:" in image:
+        return image
+    try:
+        out = subprocess.run(["docker", "image", "inspect", "--format", "{{json .RepoDigests}}", image], check=True,
+                             capture_output=True, text=True).stdout
+    except subprocess.CalledProcessError as e:
+        raise Failure(f"cannot inspect {image}: {e.stderr.strip()}") from None
+    name = image.rsplit(":", 1)[0] if ":" in image.rsplit("/", 1)[-1] else image
+    digests = [d for d in json.loads(out) or [] if d.split("@", 1)[0] in (name, f"docker.io/{name}")]
+    if not digests:
+        raise Failure(f"{image} has no registry digest for {name}; pull it first")
+    return digests[0]
+
+
+def pinned_build_argv(settings: dict) -> list[str]:
+    """The build command with the base image by the digest the run pulled, when known."""
+    argv = list(settings["build-argv"])
+    if settings.get("base-image-digest") and "--base-image" in argv:
+        argv[argv.index("--base-image") + 1] = settings["base-image-digest"]
+    return argv
+
+
+def cmd_record_digest(args):
+    """Adds <key>-digest of a pulled image to a settings JSON, or merges another such JSON into it."""
+    path = Path(args.settings)
+    data = read_json(path) if path.is_file() else {}
+    if args.merge:
+        data.update(read_json(args.merge))
+    else:
+        data[f"{args.key}-digest"] = image_digest(args.image)
+        log(f"{args.key} {args.image} is {data[f'{args.key}-digest']}")
+    write_json(path, data)
+
+
 def anchor_idl_argv(settings: dict, workspace: str, out: str) -> list[str]:
     """`anchor idl build` in anchor-image. Anchor builds the IDL on RUSTUP_TOOLCHAIN (installing it), else on
     the image's `nightly`, which can be older than what Cargo.lock needs."""
     argv = ["docker", "run", "--rm", "-v", f"{workspace}:/work", "-w", "/work"]
     if settings.get("idl-rust-toolchain"):
         argv += ["-e", f"RUSTUP_TOOLCHAIN={settings['idl-rust-toolchain']}"]
-    return argv + ["--entrypoint", "anchor", settings["anchor-image"],
+    return argv + ["--entrypoint", "anchor", settings.get("anchor-image-digest") or settings["anchor-image"],
                    "idl", "build", "-p", settings["library-name"], "-o", out]
 
 
@@ -1463,7 +1499,7 @@ def cmd_proposal(args):
                           "only a native treasury (a system account) can")
         record = ix_otter_verify(onchain["program"], onchain["signer"], vb.get("exists", False),
                                  settings["solana-verify-version"], f"https://github.com/{args.repository}",
-                                 settings["commit"], settings["build-argv"][2:], onchain["last_deploy_slot"])
+                                 settings["commit"], pinned_build_argv(settings)[2:], onchain["last_deploy_slot"])
     close_idl = None
     if settings.get("close-anchor-idl") == "true":
         anchor = onchain.get("anchor_idl") or {}
@@ -1500,7 +1536,7 @@ def verification_section(settings: dict, plan: dict, args, program_buffer: str |
                          idl_buffer: str | None, authority: str, holder: str | None = None) -> list[str]:
     repo_url = f"https://github.com/{args.repository}"
     name = settings["library-name"]
-    build_cmd = shlex.join(settings["build-argv"])
+    build_cmd = shlex.join(pinned_build_argv(settings))
     rpc = "https://api.mainnet-beta.solana.com"
     lines = [
         "## Verify it yourself",
@@ -1679,6 +1715,8 @@ def cmd_report(args):
     for key in SETTING_KEYS:
         if settings.get(key):
             lines.append(f"| {key} | `{settings[key]}` | {settings.get('source', {}).get(key, '')} |")
+        if settings.get(f"{key}-digest"):
+            lines.append(f"| {key} digest | `{settings[f'{key}-digest']}` | pulled |")
     lines += ["", f"Upgrade authority `{authority}`"
               + (f" (treasury of governance `{gov['governance']}`)" if gov else "") + ".", ""]
     extend = plan.get("extend")
@@ -1841,6 +1879,12 @@ def main(argv=None):
     c.add_argument("--out", required=True)
     for key in SETTING_KEYS:
         c.add_argument(f"--{key}", default="")
+
+    c = command("record-digest", cmd_record_digest)
+    c.add_argument("--settings", required=True)
+    c.add_argument("--key", choices=("base-image", "anchor-image"))
+    c.add_argument("--image")
+    c.add_argument("--merge")
 
     c = command("build", cmd_build)
     c.add_argument("--workspace", required=True)
