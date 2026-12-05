@@ -31,6 +31,7 @@ import base64
 import hashlib
 import json
 import os
+import shutil
 import struct
 import subprocess
 import sys
@@ -258,7 +259,8 @@ class Scenario:
         settings = self.path(f"{tag}-settings.json")
         pb.write_json(settings, {"commit": "0" * 40, "library-name": "test_program", "build-argv": ["true"],
                                  "solana-verify-version": "0.4.15", "idl": "idl.json", "source": {},
-                                 "base-image": self.image, **({"idl-account": "anchor"} if multisig else {})})
+                                 "base-image": self.image,
+                                 **({"idl-account": "anchor", "multisig-tool": "scripts/multisig"} if multisig else {})})
         compare_dir = self.path(f"{tag}-idl")
         os.makedirs(compare_dir, exist_ok=True)
         if idl:
@@ -514,6 +516,21 @@ def multisig_scenarios(args, work: Path, rpc: pb.Rpc, keys: dict[str, pb.Keypair
     assert pb.read_program(rpc, n.program)["hash"] == before["hash"]
     multisig.execute(tx, upgrade, (executor,))
     n.check_upgraded(grown, result, None)
+    # the review gives the owners' commands of the repository's multisig tool, the upgrade executed by E
+    review = Path(work / "n1-review.md").read_text()
+    art = "--artifact multisig.json"
+    for line in (f"git checkout {'0' * 40}", "cd scripts/multisig && pnpm install --frozen-lockfile",
+                 "Put `multisig.json` of the `program-buffer-proposal` artifact in that directory.",
+                 f"pnpm multisig propose {art} --keypair usb://ledger",
+                 f"pnpm multisig check {art} --transaction <UPGRADE TRANSACTION>",
+                 f"pnpm multisig approve {art} --transaction <UPGRADE TRANSACTION> --keypair usb://ledger",
+                 (f"pnpm multisig execute {art} --transaction <UPGRADE TRANSACTION> --signer <EXECUTOR KEYPAIR or "
+                  "usb://ledger>"),
+                 f"The upgrade needs the executor `{executor.pubkey}`, which signs and pays:",
+                 f"pnpm multisig propose --abort {art} --keypair usb://ledger",
+                 f"pnpm multisig execute {art} --transaction <CLOSE-BUFFER TRANSACTION> --fee-payer usb://ledger",
+                 "python3 -I program_buffer.py check-multisig --transaction <UPGRADE TRANSACTION>"):
+        assert line in review, f"the review lacks: {line}"
     print(f"[{label}] n1: multisig upgrade with {len(extensions)} extension(s), executor required")
 
     # n2: the IDL account holds more lamports than its rent and grows in one step; the verified-build
@@ -536,6 +553,9 @@ def multisig_scenarios(args, work: Path, rpc: pb.Rpc, keys: dict[str, pb.Keypair
     n.check_anchor_idl(result, one_step)
     vb = rpc.account(pb.otter_verify_address(n.program, multisig.signer))
     assert vb and vb["owner"] == pb.OTTER_VERIFY and rpc.balance(multisig.signer) == 0, "the signer paid the record"
+    review = Path(work / "n2-review.md").read_text()
+    assert ("pnpm multisig execute --artifact multisig.json --transaction <VERIFIED-BUILD TRANSACTION> --fee-payer "
+            "usb://ledger") in review, "the record is executed with a fee payer, without the executor"
     print(f"[{label}] n2: IDL resized {resize['from']} -> {resize['to']}, verified-build record {pb.sol(record)} SOL")
 
     # n3: a large IDL grows in two steps, the account reading empty between them. The IDL proposal runs on the
@@ -892,6 +912,37 @@ def unit_tests():
     except pb.Failure as e:
         assert "failed" in str(e), e
     print("unit: a processed error expires unconfirmed, a confirmed one fails")
+
+    # multisig-tool: only with a multisig, and only where the built commit has the tool
+    workspace = Path(tempfile.mkdtemp(prefix="pb-settings-"))
+    (workspace / ".github").mkdir()
+    (workspace / ".github/program-buffer.toml").write_text(
+        'library-name = "test_program"\nbase-image = "example/image:1"\nmultisig-tool = "scripts/multisig"\n')
+    git = ["git", "-C", str(workspace), "-c", "user.name=test", "-c", "user.email=test@example.invalid"]
+
+    def commit():
+        subprocess.run([*git, "add", "-A"], check=True)
+        subprocess.run([*git, "commit", "-q", "-m", "settings"], check=True)
+
+    def settings(*argv: str) -> subprocess.CompletedProcess:
+        return subprocess.run([sys.executable, "-I", TOOL, "settings", "--workspace", str(workspace), "--file",
+                               ".github/program-buffer.toml", "--out", str(workspace / "settings.json"), *argv],
+                              text=True, capture_output=True, check=False)
+
+    subprocess.run(["git", "init", "-q", str(workspace)], check=True)
+    commit()
+    result = settings()
+    assert result.returncode and "the caller names no multisig" in result.stderr, result.stderr
+    result = settings("--multisig", pb.SYSTEM_PROGRAM)
+    assert result.returncode and "no scripts/multisig/package.json in the built commit" in result.stderr, result.stderr
+    (workspace / "scripts/multisig").mkdir(parents=True)
+    (workspace / "scripts/multisig/package.json").write_text("{}\n")
+    commit()
+    result = settings("--multisig", pb.SYSTEM_PROGRAM)
+    assert result.returncode == 0, result.stderr
+    assert pb.read_json(str(workspace / "settings.json"))["multisig-tool"] == "scripts/multisig"
+    shutil.rmtree(workspace)
+    print("unit: multisig-tool refused without a multisig or its package.json, taken with both")
 
 
 def mainnet_program(address: str, path: str | None) -> str:

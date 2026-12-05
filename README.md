@@ -306,6 +306,8 @@ For a program whose upgrade authority is the signer of a [Serum multisig](https:
 
 Instead of `proposal.yaml`, the run writes `multisig.json`: the multisig, its program, signer, threshold, ownerSetSeqno and executor, then `transactions` in execution order (`extend-N` with `ExtendProgramChecked`, `upgrade`, `verified-build`) and `abort` (`close-buffer`). Each entry is one instruction with its accounts and flags, as a multisig transaction stores it. An owner proposes the entries in order with the repository's multisig tool on a Ledger. Approvers check each multisig transaction with `program_buffer.py check-multisig`, which also lists the approvals so far; the report prints the command for every entry.
 
+With the `multisig-tool` setting (e.g. `scripts/multisig` for liquid-staking-program), the review and the proposal summary also give the owners' commands of that tool at the built commit: install it, take `multisig.json` from the `program-buffer-proposal` artifact (the tool checks that the multisig holds the buffer, so owners propose only after the handoff), propose the entries with a Ledger, check and approve each one, execute them in order (the upgrade with the executor's signature, the others with a fee payer), and the abort with `propose --abort`.
+
 With `verified-build`, the multisig signer pays the record's rent, so the handoff sends it what it lacks.
 
 At the handoff the proposer also prefunds what the IDL proposal's resize needs: the Anchor IDL account's extra rent and, for a resize in several steps, the IDL treasury's share. The plan counts these, and the signer's record rent, as spent: they stay on chain when the vote fails or the multisig never executes, unlike the buffers' rent, which the abort returns.
@@ -339,6 +341,7 @@ The write job sends each Anchor `IdlWrite` once per blockhash and, when one expi
 | `idl-committed` | — | An IDL the repository keeps; the run compares it with the generated one |
 | `close-anchor-idl` | `false` | `true` closes the program's legacy Anchor IDL account (`anchor:idl`, owned by the upgrade authority) in the proposal, before the upgrade, so the deployed program runs Anchor's `IdlCloseAccount`; the Program Metadata IDL replaces it |
 | `idl-account` | `program-metadata` | Where the IDL goes: the Program Metadata canonical account, or `anchor`, the program's existing Anchor IDL account, through the `idl-governance` proposal (see [Multisig upgrade authority](#multisig-upgrade-authority)) |
+| `multisig-tool` | — | With a multisig: the path, from the repository root, of the owners' multisig tool, a pnpm package with a `multisig` script (`pnpm multisig propose`, `check`, `approve`, `execute`). The build fails when its `package.json` is missing at the built commit, or when the caller names no multisig |
 
 The published IDL is the one generated from the built commit. When the repository also commits one (`idl-committed`), the run compares the two and raises a warning annotation if they differ. The summary then lists the instructions, accounts, types, events and errors that differ, plus the diff. The generated IDL is also compared with the IDL on chain, which shows voters what the proposal changes. The full diffs are in the build artifact (`idl-committed.diff`, `idl-onchain.diff`).
 

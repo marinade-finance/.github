@@ -67,7 +67,8 @@ on:
       settings-file:
         description: >-
           TOML read at `ref` whose keys (library-name, base-image, solana-verify-version, cargo-args,
-          idl, anchor-image, idl-rust-toolchain, idl-committed, idl-account) override the inputs of the same name.
+          idl, anchor-image, idl-rust-toolchain, idl-committed, idl-account, multisig-tool) override the inputs of
+          the same name.
         required: false
         default: .github/program-buffer.toml
         type: string
@@ -119,6 +120,13 @@ on:
         description: >-
           Where the IDL goes: "program-metadata" (the Program Metadata canonical account, default) or "anchor"
           (the program's existing Anchor IDL account, whose authority is the idl-governance treasury).
+        required: false
+        default: ""
+        type: string
+      multisig-tool:
+        description: >-
+          With multisig: the path, from the repository root, of the owners' multisig tool (a pnpm package with a
+          `multisig` script). The review then prints its commands for proposing, approving and executing.
         required: false
         default: ""
         type: string
@@ -255,12 +263,15 @@ jobs:
           IDL_RUST_TOOLCHAIN: ${{ inputs.idl-rust-toolchain }}
           IDL_COMMITTED: ${{ inputs.idl-committed }}
           IDL_ACCOUNT: ${{ inputs.idl-account }}
+          MULTISIG_TOOL: ${{ inputs.multisig-tool }}
+          MULTISIG: ${{ inputs.multisig }}
         run: |
           python3 -I "$PB" settings --workspace source --file "$SETTINGS_FILE" --out pb/settings.json \
             --library-name="$LIBRARY_NAME" --base-image="$BASE_IMAGE" \
             --solana-verify-version="$SOLANA_VERIFY_VERSION" --cargo-args="$CARGO_ARGS" \
             --idl="$IDL" --anchor-image="$ANCHOR_IMAGE" --idl-rust-toolchain="$IDL_RUST_TOOLCHAIN" \
-            --idl-committed="$IDL_COMMITTED" --idl-account="$IDL_ACCOUNT"
+            --idl-committed="$IDL_COMMITTED" --idl-account="$IDL_ACCOUNT" --multisig-tool="$MULTISIG_TOOL" \
+            --multisig="$MULTISIG"
 
       - name: Pull the verifiable build image
         shell: bash
@@ -353,12 +364,15 @@ jobs:
           IDL_RUST_TOOLCHAIN: ${{ inputs.idl-rust-toolchain }}
           IDL_COMMITTED: ${{ inputs.idl-committed }}
           IDL_ACCOUNT: ${{ inputs.idl-account }}
+          MULTISIG_TOOL: ${{ inputs.multisig-tool }}
+          MULTISIG: ${{ inputs.multisig }}
         run: |
           python3 -I "$PB" settings --workspace source --file "$SETTINGS_FILE" --out pb/settings.json \
             --library-name="$LIBRARY_NAME" --base-image="$BASE_IMAGE" \
             --solana-verify-version="$SOLANA_VERIFY_VERSION" --cargo-args="$CARGO_ARGS" \
             --idl="$IDL" --anchor-image="$ANCHOR_IMAGE" --idl-rust-toolchain="$IDL_RUST_TOOLCHAIN" \
-            --idl-committed="$IDL_COMMITTED" --idl-account="$IDL_ACCOUNT"
+            --idl-committed="$IDL_COMMITTED" --idl-account="$IDL_ACCOUNT" --multisig-tool="$MULTISIG_TOOL" \
+            --multisig="$MULTISIG"
 
       - name: Pull the anchor image
         if: steps.settings.outputs.idl == 'anchor'
