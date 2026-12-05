@@ -1,0 +1,818 @@
+name: Program buffer (reusable)
+
+# See README "Program buffer proposals". Callers share one `concurrency` group with
+# program-buffer-close: a failed run closes every buffer the proposer key holds.
+
+permissions:
+  contents: read
+
+on:
+  workflow_call:
+    inputs:
+      ref:
+        description: Commit, tag or branch to build.
+        required: true
+        type: string
+      program-id:
+        description: The program to upgrade.
+        required: true
+        type: string
+      governance:
+        description: >-
+          SPL Governance account; it or its native treasury must be the program's upgrade authority.
+          Required unless multisig.
+        required: false
+        default: ""
+        type: string
+      multisig:
+        description: >-
+          Serum multisig account whose signer is the program's upgrade authority, instead of governance.
+          The run then writes multisig.json, which the multisig owners propose, instead of proposal.yaml.
+        required: false
+        default: ""
+        type: string
+      executor:
+        description: >-
+          With multisig: the public key that co-signs the upgrade. It is a signer of the multisig's Upgrade
+          instruction, so the upgrade executes only in a transaction it signs. Required with multisig unless dry-run.
+        required: false
+        default: ""
+        type: string
+      idl-governance:
+        description: >-
+          SPL Governance whose native treasury is the Anchor IDL account's authority (idl-account anchor);
+          the IDL goes to its own proposal, idl-proposal.yaml. Defaults to governance.
+        required: false
+        default: ""
+        type: string
+      proposer:
+        description: >-
+          Public key of the PROGRAM_BUFFER_KEYPAIR environment secret, the address the funder pays.
+          Required unless dry-run.
+        required: false
+        default: ""
+        type: string
+      refund-to:
+        description: >-
+          Receives every refund: the buffer rent when the upgrade (or the abort proposal) executes,
+          and what the proposer holds at the end of the run. Required unless dry-run.
+        required: false
+        default: ""
+        type: string
+      dry-run:
+        description: Build and compare only; nothing is written and no approval is requested.
+        required: false
+        default: true
+        type: boolean
+      settings-file:
+        description: >-
+          TOML read at `ref` whose keys (library-name, base-image, solana-verify-version, cargo-args,
+          idl, anchor-image, idl-rust-toolchain, idl-committed, idl-account) override the inputs of the same name.
+        required: false
+        default: .github/program-buffer.toml
+        type: string
+      library-name:
+        description: Crate [lib] name, the .so stem. Used when the settings file at `ref` does not set it.
+        required: false
+        default: ""
+        type: string
+      base-image:
+        description: Verifiable build image; derived from Cargo.lock's solana-program when empty.
+        required: false
+        default: ""
+        type: string
+      solana-verify-version:
+        description: solana-verify version; a bump can change the hash.
+        required: false
+        default: ""
+        type: string
+      cargo-args:
+        description: Arguments after `--` of solana-verify build; `{commit}`, `{commit_short}` (7 chars) and `{version}` (the library crate version) are substituted.
+        required: false
+        default: ""
+        type: string
+      idl:
+        description: '"anchor" (anchor idl build in anchor-image), a path to an IDL JSON in the repo, or "none".'
+        required: false
+        default: ""
+        type: string
+      anchor-image:
+        description: Image for anchor idl build; derived from Anchor.toml [toolchain] anchor_version when empty (quay.io/ottersec/anchor from Anchor 1).
+        required: false
+        default: ""
+        type: string
+      idl-rust-toolchain:
+        description: >-
+          Rust toolchain anchor idl build runs on inside anchor-image (it needs a nightly, e.g.
+          nightly-2026-07-01). Empty uses the image's own nightly, which can be older than Cargo.lock needs.
+        required: false
+        default: ""
+        type: string
+      idl-committed:
+        description: >-
+          Path of an IDL the repository commits. The run compares it with the generated IDL (which is
+          what gets published) and warns with the difference.
+        required: false
+        default: ""
+        type: string
+      idl-account:
+        description: >-
+          Where the IDL goes: "program-metadata" (the Program Metadata canonical account, default) or "anchor"
+          (the program's existing Anchor IDL account, whose authority is the idl-governance treasury).
+        required: false
+        default: ""
+        type: string
+      verified-build:
+        description: >-
+          Add the explorer's verified-build record (otter-verify), signed by the upgrade authority, to the
+          proposal. Only for a public repository: the verifier clones it.
+        required: false
+        default: false
+        type: boolean
+      environment:
+        description: >-
+          Prefix of the three gated environments, <prefix>-write, <prefix>-handoff and <prefix>-refund,
+          each holding PROGRAM_BUFFER_KEYPAIR, PROGRAM_BUFFER_RPC_URL and the required reviewers.
+        required: false
+        default: program-buffer
+        type: string
+      cli-image:
+        description: >-
+          Image providing the Solana CLI for the jobs that hold the proposer key (solana-verifiable-build
+          4.0.3). Must be pinned by digest, name@sha256:<64 hex>, so no retag changes it; a tag fails the run
+          before any job gets the key.
+        required: false
+        default: solanafoundation/solana-verifiable-build@sha256:588d0c6f45c2faa4456c7b8279897d8af8c6cd17e9613bb8ddf622a820039eb2
+        type: string
+      rpc-url:
+        description: Mainnet RPC for reads; the write job prefers the PROGRAM_BUFFER_RPC_URL environment secret.
+        required: false
+        default: https://api.mainnet-beta.solana.com
+        type: string
+      compute-unit-price:
+        description: Priority fee of the buffer writes, in micro-lamports per compute unit.
+        required: false
+        default: 100000
+        type: number
+    secrets:
+      PROGRAM_BUFFER_KEYPAIR:
+        description: Set it on the environment; the caller passes secrets inherit, the only way the job sees it.
+        required: false
+      PROGRAM_BUFFER_RPC_URL:
+        description: Mainnet RPC that lands transactions reliably; set it on the environment (secrets inherit).
+        required: false
+    outputs:
+      built-hash:
+        description: Executable hash of the build.
+        value: ${{ jobs.plan.outputs.built-hash }}
+      upgrade-needed:
+        description: '"true" when the build differs from the deployed program.'
+        value: ${{ jobs.plan.outputs.upgrade-needed }}
+
+jobs:
+  # build (verifiable build) and idl (anchor idl build) compile the program for different targets with
+  # different toolchains, so they share nothing and run in parallel; plan joins them.
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      PROGRAM_ID: ${{ inputs.program-id }}
+      GOVERNANCE: ${{ inputs.governance }}
+      MULTISIG: ${{ inputs.multisig }}
+      EXECUTOR: ${{ inputs.executor }}
+      IDL_GOVERNANCE: ${{ inputs.idl-governance }}
+      PROPOSER: ${{ inputs.proposer }}
+      REFUND_TO: ${{ inputs.refund-to }}
+      DRY_RUN: ${{ inputs.dry-run }}
+      RPC_URL: ${{ inputs.rpc-url }}
+      CLI_IMAGE: ${{ inputs.cli-image }}
+    steps:
+      - name: Check inputs
+        shell: bash
+        run: |
+          set -euo pipefail
+          pubkey='^[1-9A-HJ-NP-Za-km-z]{32,44}$'
+          [[ "$PROGRAM_ID" =~ $pubkey ]] || { echo "::error::PROGRAM_ID '$PROGRAM_ID' is not a public key"; exit 1; }
+          if [[ -z "$GOVERNANCE" && -z "$MULTISIG" ]]; then
+            echo "::error::governance is required unless multisig"; exit 1
+          fi
+          for name in GOVERNANCE MULTISIG EXECUTOR IDL_GOVERNANCE; do
+            value="${!name}"
+            if [[ -n "$value" ]] && ! [[ "$value" =~ $pubkey ]]; then
+              echo "::error::$name '$value' is not a public key"; exit 1
+            fi
+          done
+          if [[ -n "$MULTISIG" && -z "$EXECUTOR" && "$DRY_RUN" != "true" ]]; then
+            echo "::error::executor is required with multisig unless dry-run"; exit 1
+          fi
+          if [[ -n "$EXECUTOR" && "$EXECUTOR" == "$PROPOSER" ]]; then
+            echo "::error::executor must not be the proposer: the run's hot key would co-sign the upgrade"; exit 1
+          fi
+          for name in PROPOSER REFUND_TO; do
+            value="${!name}"
+            if [[ -z "$value" ]]; then
+              [[ "$DRY_RUN" == "true" ]] || { echo "::error::$name is required unless dry-run"; exit 1; }
+            elif ! [[ "$value" =~ $pubkey ]]; then
+              echo "::error::$name '$value' is not a public key"; exit 1
+            fi
+          done
+          if [[ -n "$PROPOSER" && "$PROPOSER" == "$REFUND_TO" ]]; then
+            echo "::error::refund-to must not be the proposer: the end-of-run sweep would return nothing"; exit 1
+          fi
+          # the jobs holding the proposer key run in this image
+          if ! [[ "$CLI_IMAGE" =~ ^[^@[:space:]]+@sha256:[0-9a-f]{64}$ ]]; then
+            echo "::error::cli-image '$CLI_IMAGE' is not pinned by digest (name@sha256:<64 hex>)"; exit 1
+          fi
+
+      # A build image and its target directory do not fit the runner's default free disk.
+      - name: Free disk space
+        shell: bash
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h /
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.ref }}
+          path: source
+          persist-credentials: false
+
+      - id: tools
+        uses: $/actions/program-buffer
+
+      - name: Resolve build settings
+        id: settings
+        shell: bash
+        env:
+          PB: ${{ steps.tools.outputs.script }}
+          SETTINGS_FILE: ${{ inputs.settings-file }}
+          LIBRARY_NAME: ${{ inputs.library-name }}
+          BASE_IMAGE: ${{ inputs.base-image }}
+          SOLANA_VERIFY_VERSION: ${{ inputs.solana-verify-version }}
+          CARGO_ARGS: ${{ inputs.cargo-args }}
+          IDL: ${{ inputs.idl }}
+          ANCHOR_IMAGE: ${{ inputs.anchor-image }}
+          IDL_RUST_TOOLCHAIN: ${{ inputs.idl-rust-toolchain }}
+          IDL_COMMITTED: ${{ inputs.idl-committed }}
+          IDL_ACCOUNT: ${{ inputs.idl-account }}
+        run: |
+          python3 -I "$PB" settings --workspace source --file "$SETTINGS_FILE" --out pb/settings.json \
+            --library-name="$LIBRARY_NAME" --base-image="$BASE_IMAGE" \
+            --solana-verify-version="$SOLANA_VERIFY_VERSION" --cargo-args="$CARGO_ARGS" \
+            --idl="$IDL" --anchor-image="$ANCHOR_IMAGE" --idl-rust-toolchain="$IDL_RUST_TOOLCHAIN" \
+            --idl-committed="$IDL_COMMITTED" --idl-account="$IDL_ACCOUNT"
+
+      - name: Pull the verifiable build image
+        shell: bash
+        env:
+          IMAGE: ${{ steps.settings.outputs.base-image }}
+          PB: ${{ steps.tools.outputs.script }}
+        run: |
+          docker pull "$IMAGE" || { echo "::error::Cannot pull '$IMAGE': set base-image to a published tag"; exit 1; }
+          python3 -I "$PB" record-digest --settings pb/settings.json --key base-image --image "$IMAGE"
+
+      - uses: dtolnay/rust-toolchain@3c5f7ea28cd621ae0bf5283f0e981fb97b8a7af9 # master
+        with:
+          toolchain: stable
+
+      - name: Cache solana-verify binary
+        id: cache-solana-verify
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cargo/bin/solana-verify
+          key: solana-verify-${{ runner.os }}-${{ steps.settings.outputs.solana-verify-version }}
+
+      - name: Install solana-verify
+        if: steps.cache-solana-verify.outputs.cache-hit != 'true'
+        shell: bash
+        env:
+          SOLANA_VERIFY_VERSION: ${{ steps.settings.outputs.solana-verify-version }}
+        run: cargo install --locked solana-verify --version "$SOLANA_VERIFY_VERSION"
+
+      - name: Verifiable build
+        shell: bash
+        env:
+          PB: ${{ steps.tools.outputs.script }}
+          LIBRARY_NAME: ${{ steps.settings.outputs.library-name }}
+        run: |
+          set -euo pipefail
+          python3 -I "$PB" build --workspace source --settings pb/settings.json
+          cp "source/target/deploy/$LIBRARY_NAME.so" pb/program.so
+
+      - name: What is deployed
+        shell: bash
+        env:
+          PB: ${{ steps.tools.outputs.script }}
+          IDL_ACCOUNT: ${{ steps.settings.outputs.idl-account }}
+        run: |
+          python3 -I "$PB" onchain --rpc "$RPC_URL" --program "$PROGRAM_ID" --governance "$GOVERNANCE" \
+            --multisig "$MULTISIG" --idl-governance "$IDL_GOVERNANCE" --idl-account "$IDL_ACCOUNT" --out pb/onchain.json
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: program-buffer-program
+          path: pb/
+          if-no-files-found: error
+          retention-days: 1
+
+  idl:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      PROGRAM_ID: ${{ inputs.program-id }}
+      RPC_URL: ${{ inputs.rpc-url }}
+    steps:
+      # A build image and its target directory do not fit the runner's default free disk.
+      - name: Free disk space
+        shell: bash
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h /
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.ref }}
+          path: source
+          persist-credentials: false
+
+      - id: tools
+        uses: $/actions/program-buffer
+
+      - name: Resolve build settings
+        id: settings
+        shell: bash
+        env:
+          PB: ${{ steps.tools.outputs.script }}
+          SETTINGS_FILE: ${{ inputs.settings-file }}
+          LIBRARY_NAME: ${{ inputs.library-name }}
+          BASE_IMAGE: ${{ inputs.base-image }}
+          SOLANA_VERIFY_VERSION: ${{ inputs.solana-verify-version }}
+          CARGO_ARGS: ${{ inputs.cargo-args }}
+          IDL: ${{ inputs.idl }}
+          ANCHOR_IMAGE: ${{ inputs.anchor-image }}
+          IDL_RUST_TOOLCHAIN: ${{ inputs.idl-rust-toolchain }}
+          IDL_COMMITTED: ${{ inputs.idl-committed }}
+          IDL_ACCOUNT: ${{ inputs.idl-account }}
+        run: |
+          python3 -I "$PB" settings --workspace source --file "$SETTINGS_FILE" --out pb/settings.json \
+            --library-name="$LIBRARY_NAME" --base-image="$BASE_IMAGE" \
+            --solana-verify-version="$SOLANA_VERIFY_VERSION" --cargo-args="$CARGO_ARGS" \
+            --idl="$IDL" --anchor-image="$ANCHOR_IMAGE" --idl-rust-toolchain="$IDL_RUST_TOOLCHAIN" \
+            --idl-committed="$IDL_COMMITTED" --idl-account="$IDL_ACCOUNT"
+
+      - name: Pull the anchor image
+        if: steps.settings.outputs.idl == 'anchor'
+        shell: bash
+        env:
+          IMAGE: ${{ steps.settings.outputs.anchor-image }}
+          PB: ${{ steps.tools.outputs.script }}
+        run: |
+          docker pull "$IMAGE" || { echo "::error::Cannot pull '$IMAGE': set anchor-image to a published tag"; exit 1; }
+          python3 -I "$PB" record-digest --settings pb/idl/image-digests.json --key anchor-image --image "$IMAGE"
+
+      - name: IDL
+        shell: bash
+        env:
+          PB: ${{ steps.tools.outputs.script }}
+        run: python3 -I "$PB" idl --workspace source --settings pb/settings.json --program "$PROGRAM_ID" --out pb/idl/idl.json
+
+      - name: Compare the IDL
+        shell: bash
+        env:
+          PB: ${{ steps.tools.outputs.script }}
+        run: |
+          python3 -I "$PB" idl-compare --rpc "$RPC_URL" --workspace source --settings pb/settings.json \
+            --program "$PROGRAM_ID" --idl pb/idl/idl.json --out-dir pb/idl
+          git -C source rev-parse HEAD > pb/idl/idl-commit
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: program-buffer-idl
+          path: pb/idl/
+          if-no-files-found: error
+          retention-days: 1
+
+  plan:
+    needs: [build, idl]
+    runs-on: ubuntu-24.04
+    # with idl-account anchor the plan rehearses the IDL proposal and its abort: about 5 minutes together for a
+    # 300 KiB packed IDL measured locally, so 30 leaves room for a slower runner and the image pull
+    timeout-minutes: 30
+    outputs:
+      built-hash: ${{ steps.plan.outputs.built-hash }}
+      upgrade-needed: ${{ steps.plan.outputs.upgrade-needed }}
+    env:
+      PROPOSER: ${{ inputs.proposer }}
+      REFUND_TO: ${{ inputs.refund-to }}
+      EXECUTOR: ${{ inputs.executor }}
+      DRY_RUN: ${{ inputs.dry-run }}
+      RPC_URL: ${{ inputs.rpc-url }}
+      CU_PRICE: ${{ inputs.compute-unit-price }}
+      # with idl-account anchor and a changed IDL, the plan executes the IDL proposal and its abort against the
+      # build on local validators from this image
+      CLI_IMAGE: ${{ inputs.cli-image }}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: program-buffer-program
+          path: pb
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: program-buffer-idl
+          path: pb
+
+      # with idl-account anchor the plan executes the IDL proposal on a local validator, signing with local keys
+      - name: Whether the plan signs
+        id: signing
+        shell: bash
+        run: |
+          set -euo pipefail
+          account=$(python3 -I -c 'import json; print(json.load(open("pb/settings.json")).get("idl-account", ""))')
+          echo "signing=$([[ "$account" == anchor ]] && echo true || echo false)" >> "$GITHUB_OUTPUT"
+
+      - id: tools
+        uses: $/actions/program-buffer
+        with:
+          signing: ${{ steps.signing.outputs.signing }}
+
+      - name: Build and IDL are of one commit
+        shell: bash
+        env:
+          REF: ${{ inputs.ref }}
+        run: |
+          built=$(jq -r .commit pb/settings.json)
+          idl=$(cat pb/idl-commit)
+          [[ "$built" == "$idl" ]] || {
+            echo "::error::build compiled $built, idl generated $idl: '$REF' moved during the run; start a new run with ref set to a commit"
+            exit 1
+          }
+
+      - name: Image digests
+        shell: bash
+        env:
+          PB: ${{ steps.tools.outputs.script }}
+        run: |
+          if [[ -f pb/image-digests.json ]]; then
+            python3 -I "$PB" record-digest --settings pb/settings.json --merge pb/image-digests.json
+          fi
+
+      - name: Funding plan
+        id: plan
+        shell: bash
+        env:
+          PB: ${{ steps.tools.outputs.script }}
+          VERIFIED_BUILD: ${{ inputs.verified-build }}
+        run: |
+          vb=(); if [[ "$VERIFIED_BUILD" == true ]]; then vb=(--verified-build); fi
+          python3 -I "$PB" plan --rpc "$RPC_URL" --onchain pb/onchain.json --so pb/program.so --idl pb/idl.json \
+            --proposer "$PROPOSER" --refund-to "$REFUND_TO" --compute-unit-price "$CU_PRICE" \
+            --settings pb/settings.json --repository "$GITHUB_REPOSITORY" "${vb[@]}" --probe-image "$CLI_IMAGE" \
+            --out pb/plan.json
+
+      - name: Report
+        shell: bash
+        env:
+          PB: ${{ steps.tools.outputs.script }}
+        run: |
+          args=()
+          [[ "$DRY_RUN" == "true" ]] && args+=(--dry-run)
+          python3 -I "$PB" report --stage build "${args[@]}" --idl-compare pb/idl-compare.json \
+            --settings pb/settings.json --plan pb/plan.json --onchain pb/onchain.json --refund-to "$REFUND_TO" \
+            --executor "$EXECUTOR" --repository "$GITHUB_REPOSITORY" --out pb/build-report.md
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: program-buffer-build
+          path: pb/
+          if-no-files-found: error
+          retention-days: 90
+
+  # write: buffers written and verified, still the proposer's. handoff (proceed) or refund (stop) follows,
+  # each behind the approval of its own environment, so the approval names the step.
+  write:
+    needs: plan
+    if: ${{ !inputs.dry-run }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    environment: ${{ format('{0}-write', inputs.environment) }}
+    container:
+      image: ${{ inputs.cli-image }}
+    outputs:
+      buffer: ${{ steps.buffer.outputs.buffer }}
+      idl-buffer: ${{ steps.idl.outputs.idl-buffer }}
+      anchor-idl-program: ${{ steps.anchor-idl.outputs.program }}
+    env:
+      RPC_URL: ${{ secrets.PROGRAM_BUFFER_RPC_URL || inputs.rpc-url }}
+      PROGRAM_ID: ${{ inputs.program-id }}
+      PROPOSER: ${{ inputs.proposer }}
+      REFUND_TO: ${{ inputs.refund-to }}
+      EXECUTOR: ${{ inputs.executor }}
+      CU_PRICE: ${{ inputs.compute-unit-price }}
+    steps:
+      - name: Require the default branch
+        if: github.ref != format('refs/heads/{0}', github.event.repository.default_branch)
+        shell: bash
+        run: |
+          echo "::error::Writing buffers runs only from the default branch, this run is on $GITHUB_REF"
+          exit 1
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: program-buffer-build
+          path: pb
+
+      # Only a run whose resolved idl-account (input or settings file) is anchor writes Anchor IDL buffers. The
+      # cleanup scans the program for them only then, never a governance program's possibly many accounts.
+      - name: Where Anchor IDL buffers can be
+        id: anchor-idl
+        shell: bash
+        run: |
+          set -euo pipefail
+          account=$(python3 -I -c 'import json; print(json.load(open("pb/settings.json")).get("idl-account", ""))')
+          program=""
+          if [[ "$account" == anchor ]]; then program="$PROGRAM_ID"; fi
+          echo "program=$program" >> "$GITHUB_OUTPUT"
+
+      - id: tools
+        uses: $/actions/program-buffer
+        with:
+          signing: true
+
+      - name: Load the proposer key
+        id: key
+        shell: bash
+        env:
+          PB: ${{ steps.tools.outputs.script }}
+          KEYPAIR: ${{ secrets.PROGRAM_BUFFER_KEYPAIR }}
+        run: python3 -I "$PB" load-key --proposer "$PROPOSER" --out "$RUNNER_TEMP/proposer.json"
+
+      - name: Check funding
+        shell: bash
+        env:
+          PB: ${{ steps.tools.outputs.script }}
+        run: python3 -I "$PB" check-funds --rpc "$RPC_URL" --plan pb/plan.json --proposer "$PROPOSER"
+
+      - name: Write the program buffer
+        id: buffer
+        shell: bash
+        run: |
+          set -euo pipefail
+          solana-keygen new --no-bip39-passphrase --silent --force -o "$RUNNER_TEMP/buffer.json"
+          echo "buffer=$(solana-keygen pubkey "$RUNNER_TEMP/buffer.json")" >> "$GITHUB_OUTPUT"
+          # A retry with the same buffer keypair resumes: the CLI writes only the chunks that differ and pays no
+          # rent again. It covers RPC hiccups such as a load-balanced node answering getFeeForMessage with null
+          # for a fresh blockhash, which the CLI reports as "Invalid blockhash" before sending anything.
+          for attempt in 1 2 3; do
+            if solana program write-buffer pb/program.so --buffer "$RUNNER_TEMP/buffer.json" \
+              -u "$RPC_URL" -k "$RUNNER_TEMP/proposer.json" \
+              --use-rpc --with-compute-unit-price "$CU_PRICE" --max-sign-attempts 50; then
+              exit 0
+            fi
+            if [[ $attempt -eq 3 ]]; then
+              exit 1
+            fi
+            echo "::warning::solana program write-buffer failed (attempt $attempt of 3); retrying in 15 s with the same buffer"
+            sleep 15
+          done
+
+      - name: Verify the program buffer
+        shell: bash
+        env:
+          PB: ${{ steps.tools.outputs.script }}
+          BUFFER: ${{ steps.buffer.outputs.buffer }}
+        run: python3 -I "$PB" verify-buffer --rpc "$RPC_URL" --buffer "$BUFFER" --so pb/program.so --authority "$PROPOSER"
+
+      - name: Write the IDL buffer
+        id: idl
+        shell: bash
+        env:
+          PB: ${{ steps.tools.outputs.script }}
+        run: |
+          set -euo pipefail
+          mode=$(python3 -I -c 'import json; print((json.load(open("pb/plan.json")).get("idl") or {}).get("mode", "none"))')
+          echo "IDL: $mode"
+          if [[ "$mode" == create || "$mode" == update ]]; then
+            python3 -I "$PB" write-idl-buffer --rpc "$RPC_URL" --keypair "$RUNNER_TEMP/proposer.json" \
+              --idl pb/idl.json --plan pb/plan.json --buffer-keypair "$RUNNER_TEMP/idl-buffer.json" \
+              --compute-unit-price "$CU_PRICE" --out pb/idl-buffer.txt
+          fi
+          echo "idl-buffer=$(cat pb/idl-buffer.txt 2>/dev/null || true)" >> "$GITHUB_OUTPUT"
+
+      - name: Review
+        shell: bash
+        env:
+          PB: ${{ steps.tools.outputs.script }}
+          BUFFER: ${{ steps.buffer.outputs.buffer }}
+          IDL_BUFFER: ${{ steps.idl.outputs.idl-buffer }}
+          GOVERNANCE: ${{ inputs.governance }}
+          VERIFIED_BUILD: ${{ inputs.verified-build }}
+        run: |
+          set -euo pipefail
+          run_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          vb=(); if [[ "$VERIFIED_BUILD" == true ]]; then vb=(--verified-build); fi
+          python3 -I "$PB" proposal --plan pb/plan.json --onchain pb/onchain.json --settings pb/settings.json \
+            --program-buffer "$BUFFER" --idl-buffer "$IDL_BUFFER" --refund-to "$REFUND_TO" --executor "$EXECUTOR" \
+            --governance "$GOVERNANCE" --repository "$GITHUB_REPOSITORY" --run-url "$run_url" --out-dir review "${vb[@]}"
+          python3 -I "$PB" report --stage review --idl-compare pb/idl-compare.json \
+            --settings pb/settings.json --plan pb/plan.json \
+            --onchain pb/onchain.json --program-buffer "$BUFFER" --idl-buffer "$IDL_BUFFER" --refund-to "$REFUND_TO" \
+            --executor "$EXECUTOR" --repository "$GITHUB_REPOSITORY" --out-dir review --out review/REVIEW.md
+          cp pb/idl.json review/ 2>/dev/null || true
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: program-buffer-review
+          path: review/
+          if-no-files-found: error
+          retention-days: 90
+
+      # On success the balance stays with the proposer: handoff spends it, refund returns it.
+      - name: Close the proposer's buffers
+        if: (failure() || cancelled()) && steps.key.outcome == 'success'
+        shell: bash
+        env:
+          PB: ${{ steps.tools.outputs.script }}
+          ANCHOR_IDL_PROGRAM: ${{ steps.anchor-idl.outputs.program }}
+        run: |
+          python3 -I "$PB" close-buffers --rpc "$RPC_URL" --keypair "$RUNNER_TEMP/proposer.json" --refund-to "$REFUND_TO" \
+            --program "$ANCHOR_IDL_PROGRAM"
+
+      - name: Return the proposer's balance
+        if: (failure() || cancelled()) && steps.key.outcome == 'success'
+        shell: bash
+        env:
+          PB: ${{ steps.tools.outputs.script }}
+          ANCHOR_IDL_PROGRAM: ${{ steps.anchor-idl.outputs.program }}
+        run: |
+          python3 -I "$PB" sweep --rpc "$RPC_URL" --keypair "$RUNNER_TEMP/proposer.json" --refund-to "$REFUND_TO" \
+            --program "$ANCHOR_IDL_PROGRAM"
+
+      - name: Remove the keys
+        if: always()
+        shell: bash
+        run: rm -f "$RUNNER_TEMP/proposer.json" "$RUNNER_TEMP/buffer.json" "$RUNNER_TEMP/idl-buffer.json"
+
+  handoff:
+    needs: [plan, write]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    environment: ${{ format('{0}-handoff', inputs.environment) }}
+    container:
+      image: ${{ inputs.cli-image }}
+    outputs:
+      started: ${{ steps.started.outputs.started }}
+    env:
+      RPC_URL: ${{ secrets.PROGRAM_BUFFER_RPC_URL || inputs.rpc-url }}
+      PROGRAM_ID: ${{ inputs.program-id }}
+      # what the write job resolved: empty unless its idl-account is anchor
+      ANCHOR_IDL_PROGRAM: ${{ needs.write.outputs.anchor-idl-program }}
+      PROPOSER: ${{ inputs.proposer }}
+      REFUND_TO: ${{ inputs.refund-to }}
+      EXECUTOR: ${{ inputs.executor }}
+      VERIFIED_BUILD: ${{ inputs.verified-build }}
+      CU_PRICE: ${{ inputs.compute-unit-price }}
+      BUFFER: ${{ needs.write.outputs.buffer }}
+      IDL_BUFFER: ${{ needs.write.outputs.idl-buffer }}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: program-buffer-build
+          path: pb
+
+      - id: tools
+        uses: $/actions/program-buffer
+        with:
+          signing: true
+
+      - name: Load the proposer key
+        id: key
+        shell: bash
+        env:
+          PB: ${{ steps.tools.outputs.script }}
+          KEYPAIR: ${{ secrets.PROGRAM_BUFFER_KEYPAIR }}
+        run: python3 -I "$PB" load-key --proposer "$PROPOSER" --out "$RUNNER_TEMP/proposer.json"
+
+      # From here the authority can move, so refund must not run. Until here nothing moved: a rejected
+      # approval or a key that does not load leaves started unset, and refund runs.
+      - id: started
+        shell: bash
+        run: echo "started=true" >> "$GITHUB_OUTPUT"
+
+      - name: Extend the program data
+        shell: bash
+        env:
+          PB: ${{ steps.tools.outputs.script }}
+        run: |
+          python3 -I "$PB" extend --rpc "$RPC_URL" --keypair "$RUNNER_TEMP/proposer.json" --plan pb/plan.json \
+            --onchain pb/onchain.json \
+            --compute-unit-price "$CU_PRICE"
+
+      - name: Hand the buffers to the upgrade authority
+        shell: bash
+        env:
+          PB: ${{ steps.tools.outputs.script }}
+        run: |
+          vb=(); if [[ "$VERIFIED_BUILD" == true ]]; then vb=(--verified-build); fi
+          python3 -I "$PB" handoff --rpc "$RPC_URL" --keypair "$RUNNER_TEMP/proposer.json" --plan pb/plan.json \
+            --onchain pb/onchain.json --program-buffer "$BUFFER" --idl-buffer "$IDL_BUFFER" --idl pb/idl.json \
+            --settings pb/settings.json --repository "$GITHUB_REPOSITORY" --compute-unit-price "$CU_PRICE" "${vb[@]}"
+
+      - name: Proposal
+        shell: bash
+        env:
+          PB: ${{ steps.tools.outputs.script }}
+          GOVERNANCE: ${{ inputs.governance }}
+        run: |
+          set -euo pipefail
+          run_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          vb=(); if [[ "$VERIFIED_BUILD" == true ]]; then vb=(--verified-build); fi
+          python3 -I "$PB" proposal --plan pb/plan.json --onchain pb/onchain.json --settings pb/settings.json \
+            --program-buffer "$BUFFER" --idl-buffer "$IDL_BUFFER" --refund-to "$REFUND_TO" --executor "$EXECUTOR" \
+            --governance "$GOVERNANCE" --repository "$GITHUB_REPOSITORY" --run-url "$run_url" --out-dir proposal "${vb[@]}"
+          python3 -I "$PB" report --stage proposal --idl-compare pb/idl-compare.json \
+            --settings pb/settings.json --plan pb/plan.json \
+            --onchain pb/onchain.json --program-buffer "$BUFFER" --idl-buffer "$IDL_BUFFER" --refund-to "$REFUND_TO" \
+            --executor "$EXECUTOR" --repository "$GITHUB_REPOSITORY" --out-dir proposal --out proposal/REPORT.md
+          cp pb/idl.json proposal/ 2>/dev/null || true
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: program-buffer-proposal
+          path: proposal/
+          if-no-files-found: error
+          retention-days: 90
+
+      - name: Close the proposer's buffers
+        if: (failure() || cancelled()) && steps.key.outcome == 'success'
+        shell: bash
+        env:
+          PB: ${{ steps.tools.outputs.script }}
+        run: |
+          python3 -I "$PB" close-buffers --rpc "$RPC_URL" --keypair "$RUNNER_TEMP/proposer.json" --refund-to "$REFUND_TO" \
+            --program "$ANCHOR_IDL_PROGRAM"
+
+      - name: Return the proposer's balance
+        if: always() && steps.key.outcome == 'success'
+        shell: bash
+        env:
+          PB: ${{ steps.tools.outputs.script }}
+        run: |
+          python3 -I "$PB" sweep --rpc "$RPC_URL" --keypair "$RUNNER_TEMP/proposer.json" --refund-to "$REFUND_TO" \
+            --program "$ANCHOR_IDL_PROGRAM"
+
+      - name: Remove the key
+        if: always()
+        shell: bash
+        run: rm -f "$RUNNER_TEMP/proposer.json"
+
+  refund:
+    needs: [write, handoff]
+    if: ${{ always() && needs.write.result == 'success' && needs.handoff.outputs.started != 'true' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    environment: ${{ format('{0}-refund', inputs.environment) }}
+    container:
+      image: ${{ inputs.cli-image }}
+    env:
+      RPC_URL: ${{ secrets.PROGRAM_BUFFER_RPC_URL || inputs.rpc-url }}
+      PROGRAM_ID: ${{ inputs.program-id }}
+      # what the write job resolved: empty unless its idl-account is anchor
+      ANCHOR_IDL_PROGRAM: ${{ needs.write.outputs.anchor-idl-program }}
+      PROPOSER: ${{ inputs.proposer }}
+      REFUND_TO: ${{ inputs.refund-to }}
+    steps:
+      - id: tools
+        uses: $/actions/program-buffer
+        with:
+          signing: true
+
+      - name: Load the proposer key
+        id: key
+        shell: bash
+        env:
+          PB: ${{ steps.tools.outputs.script }}
+          KEYPAIR: ${{ secrets.PROGRAM_BUFFER_KEYPAIR }}
+        run: python3 -I "$PB" load-key --proposer "$PROPOSER" --out "$RUNNER_TEMP/proposer.json"
+
+      - name: Close the proposer's buffers
+        shell: bash
+        env:
+          PB: ${{ steps.tools.outputs.script }}
+        run: |
+          python3 -I "$PB" close-buffers --rpc "$RPC_URL" --keypair "$RUNNER_TEMP/proposer.json" --refund-to "$REFUND_TO" \
+            --program "$ANCHOR_IDL_PROGRAM"
+
+      - name: Return the proposer's balance
+        if: always() && steps.key.outcome == 'success'
+        shell: bash
+        env:
+          PB: ${{ steps.tools.outputs.script }}
+        run: |
+          python3 -I "$PB" sweep --rpc "$RPC_URL" --keypair "$RUNNER_TEMP/proposer.json" --refund-to "$REFUND_TO" \
+            --program "$ANCHOR_IDL_PROGRAM"
+
+      - name: Remove the key
+        if: always()
+        shell: bash
+        run: rm -f "$RUNNER_TEMP/proposer.json"
