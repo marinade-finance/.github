@@ -107,8 +107,9 @@ on:
         type: string
       cli-image:
         description: >-
-          Image providing the Solana CLI for the jobs that hold the proposer key; by digest, so no retag
-          changes it (solana-verifiable-build 4.0.3).
+          Image providing the Solana CLI for the jobs that hold the proposer key (solana-verifiable-build
+          4.0.3). Must be pinned by digest, name@sha256:<64 hex>, so no retag changes it; a tag fails the run
+          before any job gets the key.
         required: false
         default: solanafoundation/solana-verifiable-build@sha256:588d0c6f45c2faa4456c7b8279897d8af8c6cd17e9613bb8ddf622a820039eb2
         type: string
@@ -150,6 +151,7 @@ jobs:
       REFUND_TO: ${{ inputs.refund-to }}
       DRY_RUN: ${{ inputs.dry-run }}
       RPC_URL: ${{ inputs.rpc-url }}
+      CLI_IMAGE: ${{ inputs.cli-image }}
     steps:
       - name: Check inputs
         shell: bash
@@ -169,6 +171,10 @@ jobs:
           done
           if [[ -n "$PROPOSER" && "$PROPOSER" == "$REFUND_TO" ]]; then
             echo "::error::refund-to must not be the proposer: the end-of-run sweep would return nothing"; exit 1
+          fi
+          # the jobs holding the proposer key run in this image
+          if ! [[ "$CLI_IMAGE" =~ ^[^@[:space:]]+@sha256:[0-9a-f]{64}$ ]]; then
+            echo "::error::cli-image '$CLI_IMAGE' is not pinned by digest (name@sha256:<64 hex>)"; exit 1
           fi
 
       # A build image and its target directory do not fit the runner's default free disk.

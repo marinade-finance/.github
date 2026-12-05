@@ -928,6 +928,20 @@ def cmd_build(args):
     subprocess.run(settings["build-argv"], cwd=args.workspace, check=True)
 
 
+def docker_repository(name: str) -> str:
+    """A repository name in one form for comparing: Docker Hub names without a docker.io host and with
+    library/ for official images, as `ubuntu`, `library/ubuntu` and `docker.io/library/ubuntu` are one."""
+    for host in ("docker.io/", "index.docker.io/", "registry-1.docker.io/"):
+        if name.startswith(host):
+            name = name[len(host):]
+            break
+    else:
+        first = name.split("/", 1)[0]
+        if "/" in name and ("." in first or ":" in first or first == "localhost"):
+            return name
+    return name if "/" in name else f"library/{name}"
+
+
 def image_digest(image: str) -> str:
     """The pulled image as name@sha256:..., a reference no retag can move."""
     if "@sha256:" in image:
@@ -938,7 +952,7 @@ def image_digest(image: str) -> str:
     except subprocess.CalledProcessError as e:
         raise Failure(f"cannot inspect {image}: {e.stderr.strip()}") from None
     name = image.rsplit(":", 1)[0] if ":" in image.rsplit("/", 1)[-1] else image
-    digests = [d for d in json.loads(out) or [] if d.split("@", 1)[0] in (name, f"docker.io/{name}")]
+    digests = [d for d in json.loads(out) or [] if docker_repository(d.split("@", 1)[0]) == docker_repository(name)]
     if not digests:
         raise Failure(f"{image} has no registry digest for {name}; pull it first")
     return digests[0]
@@ -1063,7 +1077,7 @@ def cmd_idl_compare(args):
             if not result["committed"]["equal"]:
                 annotate("warning", f"The committed IDL {committed} differs from the one generated from this "
                                     f"commit, which is what gets published: {result['committed']['changes']}")
-    entry = read_pm_account(Rpc(args.rpc), canonical_metadata_address(args.program))
+    entry = read_pm_account(Rpc(args.rpc), canonical_metadata_address(args.program), prefunded_ok=True)
     if entry is None:
         result["onchain"] = {"missing": True}
     else:

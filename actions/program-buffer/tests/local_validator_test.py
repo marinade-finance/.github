@@ -156,10 +156,23 @@ class Scenario:
         p, r = self.keys["proposer"].pubkey, self.keys["refund"].pubkey
         t = self.governance.treasury
         onchain, plan = self.path(f"{tag}-onchain.json"), self.path(f"{tag}-plan.json")
+        settings = self.path("settings.json")
+        pb.write_json(settings, {"commit": "0" * 40, "library-name": "test_program", "build-argv": ["true"],
+                                 "solana-verify-version": "0.4.15", "idl": "idl.json", "source": {},
+                                 "base-image": self.image})
+        compare_dir = self.path(f"{tag}-idl")
+        os.makedirs(compare_dir, exist_ok=True)
+        if idl:
+            # what the workflow's IDL job runs before the plan, against the same chain state
+            tool("idl-compare", "--rpc", RPC, "--workspace", str(self.work), "--settings", settings,
+                 "--program", self.program, "--idl", idl, "--out-dir", compare_dir)
         tool("onchain", "--rpc", RPC, "--program", self.program, "--upgrade-authority", t, "--out", onchain)
         tool("plan", "--rpc", RPC, "--onchain", onchain, "--so", so, "--idl", idl or "", "--proposer", p,
              "--refund-to", r, "--out", plan)
         plan_data = pb.read_json(plan)
+        if idl:
+            onchain_idl = pb.read_json(f"{compare_dir}/idl-compare.json")["onchain"]
+            assert bool(onchain_idl.get("missing")) == (plan_data["idl"]["mode"] == "create"), onchain_idl
         airdrop(self.rpc, p, plan_data["required_lamports"] // pb.LAMPORTS_PER_SOL + 1)
         tool("check-funds", "--rpc", RPC, "--plan", plan, "--proposer", p)
         program_buffer = self.write_program_buffer(so)
@@ -173,17 +186,14 @@ class Scenario:
         tool("handoff", "--rpc", RPC, "--keypair", self.path("proposer.json"), "--plan", plan, "--onchain", onchain,
              "--program-buffer", program_buffer, "--idl-buffer", idl_buffer, "--idl", idl or "")
         tool("verify-buffer", "--rpc", RPC, "--buffer", program_buffer, "--so", so, "--authority", t)
-        settings = self.path("settings.json")
-        pb.write_json(settings, {"commit": "0" * 40, "library-name": "test_program", "build-argv": ["true"],
-                                 "solana-verify-version": "0.4.15", "idl": "idl.json", "source": {},
-                                 "base-image": self.image})
         out_dir = self.path(f"{tag}-proposal")
         tool("proposal", "--plan", plan, "--onchain", onchain, "--settings", settings, "--program-buffer",
              program_buffer, "--idl-buffer", idl_buffer, "--refund-to", r, "--repository", "example/repo",
              "--run-url", "https://example.invalid/run", "--out-dir", out_dir)
         tool("report", "--stage", "proposal", "--settings", settings, "--plan", plan, "--onchain", onchain,
              "--program-buffer", program_buffer, "--idl-buffer", idl_buffer, "--refund-to", r,
-             "--repository", "example/repo", "--out-dir", out_dir, "--out", self.path(f"{tag}-report.md"))
+             "--repository", "example/repo", "--out-dir", out_dir, "--out", self.path(f"{tag}-report.md"),
+             *(["--idl-compare", f"{compare_dir}/idl-compare.json"] if idl else []))
         tool("sweep", "--rpc", RPC, "--keypair", self.path("proposer.json"), "--refund-to", r)
         assert self.rpc.balance(p) == 0, "the sweep leaves the proposer empty"
         return {"plan": plan_data, "payloads": pb.read_json(f"{out_dir}/payloads.json"),
