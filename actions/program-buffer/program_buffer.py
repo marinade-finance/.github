@@ -1671,7 +1671,8 @@ def write_anchor_idl_buffer(args, plan: dict):
         except ExpiredUnconfirmed as e:
             log(f"{e}; reading the buffer to decide")
     else:
-        raise Failure(f"Anchor IDL buffer {buffer.pubkey}: not created after {ANCHOR_IDL_SEND_ATTEMPTS} attempts")
+        if rpc.account(buffer.pubkey) is None:
+            raise Failure(f"Anchor IDL buffer {buffer.pubkey}: not created after {ANCHOR_IDL_SEND_ATTEMPTS} attempts")
     # IdlWrite appends rather than writing at an offset (Program Metadata's Write takes one): each chunk
     # continues from the data_len on chain, and only that decides whether a chunk is sent again
     sends: dict[int, int] = {}
