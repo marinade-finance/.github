@@ -16,6 +16,13 @@ on:
         description: Receives the closed buffers' rent and the proposer's balance.
         required: true
         type: string
+      program-id:
+        description: >-
+          The program whose Anchor IDL buffers the proposer still holds are closed too (idl-account anchor).
+          Empty closes only the BPF loader and Program Metadata buffers.
+        required: false
+        default: ""
+        type: string
       environment:
         description: Prefix of the gated environments; the close runs in <prefix>-refund.
         required: false
@@ -64,6 +71,7 @@ jobs:
       RPC_URL: ${{ secrets.PROGRAM_BUFFER_RPC_URL || inputs.rpc-url }}
       PROPOSER: ${{ inputs.proposer }}
       REFUND_TO: ${{ inputs.refund-to }}
+      PROGRAM_ID: ${{ inputs.program-id }}
     steps:
       - name: Check inputs
         shell: bash
@@ -71,6 +79,7 @@ jobs:
           set -euo pipefail
           [[ "$REFUND_TO" =~ ^[1-9A-HJ-NP-Za-km-z]{32,44}$ ]] || { echo "::error::refund-to '$REFUND_TO' is not a public key"; exit 1; }
           [[ "$REFUND_TO" != "$PROPOSER" ]] || { echo "::error::refund-to must not be the proposer"; exit 1; }
+          [[ -z "$PROGRAM_ID" || "$PROGRAM_ID" =~ ^[1-9A-HJ-NP-Za-km-z]{32,44}$ ]] || { echo "::error::program-id '$PROGRAM_ID' is not a public key"; exit 1; }
 
       - name: Require the default branch
         if: github.ref != format('refs/heads/{0}', github.event.repository.default_branch)
@@ -96,7 +105,9 @@ jobs:
         shell: bash
         env:
           PB: ${{ steps.tools.outputs.script }}
-        run: python3 -I "$PB" close-buffers --rpc "$RPC_URL" --keypair "$RUNNER_TEMP/proposer.json" --refund-to "$REFUND_TO"
+        run: |
+          python3 -I "$PB" close-buffers --rpc "$RPC_URL" --keypair "$RUNNER_TEMP/proposer.json" --refund-to "$REFUND_TO" \
+            --program "$PROGRAM_ID"
 
       - name: Return the proposer's balance
         if: always() && steps.key.outcome == 'success'

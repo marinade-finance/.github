@@ -6,13 +6,19 @@ by tests/cpi-executor, signed by its PDA `[b"treasury"]`, which is the test prog
 authority. CPI matters: it refuses the permissionless ExtendProgram and limits how much one
 transaction may grow an account.
 
+The multisig scenario upgrades through the mainnet Serum multisig program, driven the way the
+repository's multisig tool drives it, and publishes the IDL to the program's Anchor IDL account,
+whose authority is the same treasury PDA.
+
 Two runs: one with the feature set of mainnet in late 2026 (ExtendProgramChecked inactive, so
 the proposer extends a growing program), one with every feature active (the proposal extends).
 
 Needs Docker, the `cryptography` package, and:
 - the Program Metadata program: `solana program dump ProgM6JCCvbYkfKqJYHePx4xxSUSqJp7rh8Lyv7nk7S pm.so`
 - tests/cpi-executor built: `cargo-build-sbf --manifest-path tests/cpi-executor/Cargo.toml`
-- two builds of one program (the deployed and the proposed .so) and its IDL
+- two builds of one Anchor program (the deployed and the proposed .so) and its IDL
+- the multisig and otter-verify programs: --multisig-so and --otter-verify-so, dumped from mainnet
+  into those paths when missing
 
     python3 tests/local_validator_test.py --pm-so pm.so --executor-so cpi_executor.so \\
         --old-so old.so --new-so new.so --idl idl.json
@@ -39,6 +45,7 @@ import program_buffer as pb  # noqa: E402
 
 TOOL = str(HERE.parent / "program_buffer.py")
 RPC = "http://127.0.0.1:8899"
+MULTISIG_PROGRAM = "msigmtwzgXJHj2ext4XJjCDmpbcMuufFb5cHuwg6Xdt"
 
 
 def run(*argv: str, capture: bool = False) -> str:
@@ -53,7 +60,7 @@ def tool(*argv: str):
 
 class Validator:
     def __init__(self, image: str, work: Path, programs: list[tuple[str, str, str]], bpf: list[tuple[str, str]],
-                 deactivate: list[str]):
+                 deactivate: list[str], accounts: list[tuple[str, str]] = ()):
         self.name = f"pb-test-validator-{os.getpid()}"
         subprocess.run(["docker", "rm", "-f", self.name], capture_output=True)
         # Agave 3.x+ asserts io_uring support, which Docker's default seccomp profile blocks.
@@ -67,6 +74,8 @@ class Validator:
             args += ["--upgradeable-program", address, f"/work/{so}", authority]
         for feature in deactivate:
             args += ["--deactivate-feature", feature]
+        for address, path in accounts:
+            args += ["--account", address, f"/work/{path}"]
         try:
             run(*args)
             self.rpc = pb.Rpc(RPC)
@@ -130,6 +139,92 @@ class Governance:
                     time.sleep(0.5)
 
 
+def sighash(name: str) -> bytes:
+    return hashlib.sha256(f"global:{name}".encode()).digest()[:8]
+
+
+class Multisig:
+    """The mainnet Serum multisig program, driven as the repository's multisig tool drives it: one multisig
+    transaction per multisig.json entry, proposed by an owner, approved, then executed with the stored
+    accounts as the remaining accounts."""
+
+    def __init__(self, rpc: pb.Rpc, payer: pb.Keypair, owners: list[pb.Keypair], threshold: int):
+        self.rpc, self.payer, self.owners, self.threshold = rpc, payer, owners, threshold
+        self.keypair = pb.Keypair.generate()
+        self.address = self.keypair.pubkey
+        for nonce in range(255, -1, -1):
+            signer = pb.create_program_address([pb.pubkey_bytes(self.address), bytes([nonce])], MULTISIG_PROGRAM)
+            if signer:
+                self.nonce, self.signer = nonce, signer
+                break
+
+    def send(self, ixs: list[pb.Ix], signers: tuple[pb.Keypair, ...], label: str):
+        pb.send_and_confirm(self.rpc, self.payer, ixs, signers, label=label)
+
+    def create(self):
+        size = 8 + 4 + 32 * len(self.owners) + 8 + 1 + 4
+        data = (sighash("create_multisig") + struct.pack("<I", len(self.owners))
+                + b"".join(pb.pubkey_bytes(o.pubkey) for o in self.owners) + struct.pack("<QB", self.threshold, self.nonce))
+        self.send([pb.ix_create_account(self.payer.pubkey, self.address, self.rpc.rent(size), size, MULTISIG_PROGRAM),
+                   pb.Ix(MULTISIG_PROGRAM, (pb.rw(self.address), pb.ro(pb.SYSVAR_RENT)), data)],
+                  (self.keypair,), "create the multisig")
+
+    def propose(self, entry: dict) -> str:
+        ix = pb.multisig_entry_ix(entry)
+        tx = pb.Keypair.generate()
+        data = (sighash("create_transaction") + pb.pubkey_bytes(ix.program) + struct.pack("<I", len(ix.accounts))
+                + b"".join(pb.pubkey_bytes(m.pubkey) + bytes([m.signer, m.writable]) for m in ix.accounts)
+                + struct.pack("<I", len(ix.data)) + ix.data)
+        size = 8 + 32 + 32 + 4 + 34 * len(ix.accounts) + 4 + len(ix.data) + 4 + len(self.owners) + 1 + 4
+        proposer = self.owners[0]
+        self.send([pb.ix_create_account(self.payer.pubkey, tx.pubkey, self.rpc.rent(size), size, MULTISIG_PROGRAM),
+                   pb.Ix(MULTISIG_PROGRAM, (pb.ro(self.address), pb.rw(tx.pubkey), pb.signer(proposer.pubkey),
+                                            pb.ro(pb.SYSVAR_RENT)), data)],
+                  (tx, proposer), f"propose {entry['name']}")
+        return tx.pubkey
+
+    def approve(self, tx: str):
+        for owner in self.owners[:self.threshold]:
+            self.send([pb.Ix(MULTISIG_PROGRAM, (pb.ro(self.address), pb.rw(tx), pb.signer(owner.pubkey)),
+                             sighash("approve"))], (owner,), f"approve {tx} by {owner.pubkey}")
+
+    def execute(self, tx: str, entry: dict, signers: tuple[pb.Keypair, ...] = ()):
+        """The stored accounts follow, with the signer flag only where a key of `signers` signs: the
+        multisig signer signs inside, by its seeds."""
+        ix = pb.multisig_entry_ix(entry)
+        signing = {k.pubkey for k in signers}
+        remaining = tuple(pb.Meta(m.pubkey, m.signer and m.pubkey in signing, m.writable) for m in ix.accounts)
+        execute = pb.Ix(MULTISIG_PROGRAM, (pb.ro(self.address), pb.ro(self.signer), pb.rw(tx), *remaining,
+                                           pb.ro(ix.program)), sighash("execute_transaction"))
+        for attempt in range(10):
+            try:
+                self.send([execute], signers, f"execute {entry['name']}")
+                return
+            except pb.Failure as e:
+                # a program extends once per block; whoever executes retries
+                if "extended in this block already" not in str(e) or attempt == 9:
+                    raise
+                time.sleep(0.5)
+
+    def run(self, entries: list[dict], signers: tuple[pb.Keypair, ...] = ()):
+        for entry in entries:
+            tx = self.propose(entry)
+            self.approve(tx)
+            self.execute(tx, entry, signers)
+
+
+def anchor_idl_account(work: Path, program: str, authority: str, idl: bytes, lamports: int) -> str:
+    """The program's Anchor IDL account as a solana-test-validator --account file."""
+    packed = pb.pack_idl(idl)
+    data = pb.ANCHOR_IDL_DISCRIMINATOR + pb.pubkey_bytes(authority) + struct.pack("<I", len(packed)) + packed
+    address = pb.anchor_idl_address(program)
+    name = f"anchor-idl-{program}.json"
+    pb.write_json(str(work / name), {"pubkey": address, "account": {
+        "lamports": lamports, "data": [base64.b64encode(data).decode(), "base64"], "owner": program,
+        "executable": False, "rentEpoch": 0, "space": len(data)}})
+    return name
+
+
 class Scenario:
     def __init__(self, work: Path, image: str, rpc: pb.Rpc, program: str, keys: dict[str, pb.Keypair],
                  governance: Governance):
@@ -151,28 +246,40 @@ class Scenario:
         assert address == buffer.pubkey, (address, buffer.pubkey)
         return address
 
-    def propose(self, so: str, idl: str | None, tag: str) -> dict:
-        """The build's plan, then the write job step by step. Returns its artifacts."""
+    def propose(self, so: str, idl: str | None, tag: str, multisig: Multisig | None = None, executor: str = "",
+                verified_build: bool = False) -> dict:
+        """The build's plan, then the write job step by step. Returns its artifacts. With a multisig, the
+        upgrade authority is its signer and the IDL goes to the Anchor IDL account."""
         p, r = self.keys["proposer"].pubkey, self.keys["refund"].pubkey
         t = self.governance.treasury
+        authority = multisig.signer if multisig else t
         onchain, plan = self.path(f"{tag}-onchain.json"), self.path(f"{tag}-plan.json")
-        settings = self.path("settings.json")
+        settings = self.path(f"{tag}-settings.json")
         pb.write_json(settings, {"commit": "0" * 40, "library-name": "test_program", "build-argv": ["true"],
                                  "solana-verify-version": "0.4.15", "idl": "idl.json", "source": {},
-                                 "base-image": self.image})
+                                 "base-image": self.image, **({"idl-account": "anchor"} if multisig else {})})
         compare_dir = self.path(f"{tag}-idl")
         os.makedirs(compare_dir, exist_ok=True)
         if idl:
             # what the workflow's IDL job runs before the plan, against the same chain state
             tool("idl-compare", "--rpc", RPC, "--workspace", str(self.work), "--settings", settings,
                  "--program", self.program, "--idl", idl, "--out-dir", compare_dir)
-        tool("onchain", "--rpc", RPC, "--program", self.program, "--upgrade-authority", t, "--out", onchain)
+        if multisig:
+            tool("onchain", "--rpc", RPC, "--program", self.program, "--multisig", multisig.address,
+                 "--idl-account", "anchor", "--idl-authority", t, "--out", onchain)
+        else:
+            tool("onchain", "--rpc", RPC, "--program", self.program, "--upgrade-authority", t, "--out", onchain)
+        vb = ["--verified-build"] if verified_build else []
+        record = ["--settings", settings, "--repository", "example/repo", *vb]
         tool("plan", "--rpc", RPC, "--onchain", onchain, "--so", so, "--idl", idl or "", "--proposer", p,
-             "--refund-to", r, "--out", plan)
+             "--refund-to", r, *record, "--out", plan)
         plan_data = pb.read_json(plan)
         if idl:
             onchain_idl = pb.read_json(f"{compare_dir}/idl-compare.json")["onchain"]
             assert bool(onchain_idl.get("missing")) == (plan_data["idl"]["mode"] == "create"), onchain_idl
+        tool("report", "--stage", "build", "--settings", settings, "--plan", plan, "--onchain", onchain,
+             "--refund-to", r, "--executor", executor, "--repository", "example/repo",
+             "--out", self.path(f"{tag}-build-report.md"))
         airdrop(self.rpc, p, plan_data["required_lamports"] // pb.LAMPORTS_PER_SOL + 1)
         tool("check-funds", "--rpc", RPC, "--plan", plan, "--proposer", p)
         program_buffer = self.write_program_buffer(so)
@@ -180,24 +287,36 @@ class Scenario:
         idl_buffer = ""
         if idl and plan_data["idl"]["mode"] != "unchanged":
             tool("write-idl-buffer", "--rpc", RPC, "--keypair", self.path("proposer.json"), "--idl", idl,
-                 "--buffer-keypair", self.path("idl-buffer-keypair.json"), "--out", self.path("idl-buffer.txt"))
+                 "--plan", plan, "--buffer-keypair", self.path("idl-buffer-keypair.json"),
+                 "--out", self.path("idl-buffer.txt"))
             idl_buffer = Path(self.path("idl-buffer.txt")).read_text().strip()
+        review_dir = self.path(f"{tag}-review")
+        tool("proposal", "--plan", plan, "--onchain", onchain, "--settings", settings, "--program-buffer",
+             program_buffer, "--idl-buffer", idl_buffer, "--refund-to", r, "--executor", executor,
+             "--repository", "example/repo", "--run-url", "https://example.invalid/run", "--out-dir", review_dir, *vb)
+        tool("report", "--stage", "review", "--settings", settings, "--plan", plan, "--onchain", onchain,
+             "--program-buffer", program_buffer, "--idl-buffer", idl_buffer, "--refund-to", r, "--executor", executor,
+             "--repository", "example/repo", "--out-dir", review_dir, "--out", self.path(f"{tag}-review.md"))
         tool("extend", "--rpc", RPC, "--keypair", self.path("proposer.json"), "--plan", plan)
         tool("handoff", "--rpc", RPC, "--keypair", self.path("proposer.json"), "--plan", plan, "--onchain", onchain,
-             "--program-buffer", program_buffer, "--idl-buffer", idl_buffer, "--idl", idl or "")
-        tool("verify-buffer", "--rpc", RPC, "--buffer", program_buffer, "--so", so, "--authority", t)
+             "--program-buffer", program_buffer, "--idl-buffer", idl_buffer, "--idl", idl or "", *record)
+        tool("verify-buffer", "--rpc", RPC, "--buffer", program_buffer, "--so", so, "--authority", authority)
         out_dir = self.path(f"{tag}-proposal")
         tool("proposal", "--plan", plan, "--onchain", onchain, "--settings", settings, "--program-buffer",
-             program_buffer, "--idl-buffer", idl_buffer, "--refund-to", r, "--repository", "example/repo",
-             "--run-url", "https://example.invalid/run", "--out-dir", out_dir)
+             program_buffer, "--idl-buffer", idl_buffer, "--refund-to", r, "--executor", executor,
+             "--repository", "example/repo", "--run-url", "https://example.invalid/run", "--out-dir", out_dir, *vb)
         tool("report", "--stage", "proposal", "--settings", settings, "--plan", plan, "--onchain", onchain,
-             "--program-buffer", program_buffer, "--idl-buffer", idl_buffer, "--refund-to", r,
+             "--program-buffer", program_buffer, "--idl-buffer", idl_buffer, "--refund-to", r, "--executor", executor,
              "--repository", "example/repo", "--out-dir", out_dir, "--out", self.path(f"{tag}-report.md"),
              *(["--idl-compare", f"{compare_dir}/idl-compare.json"] if idl else []))
         tool("sweep", "--rpc", RPC, "--keypair", self.path("proposer.json"), "--refund-to", r)
         assert self.rpc.balance(p) == 0, "the sweep leaves the proposer empty"
-        return {"plan": plan_data, "payloads": pb.read_json(f"{out_dir}/payloads.json"),
-                "program_buffer": program_buffer, "idl_buffer": idl_buffer}
+        out = Path(out_dir)
+        return {"plan": plan_data, "program_buffer": program_buffer, "idl_buffer": idl_buffer,
+                "out_dir": out_dir, "onchain": pb.read_json(onchain),
+                **{key: pb.read_json(str(out / name)) for key, name in (
+                    ("payloads", "payloads.json"), ("multisig", "multisig.json"), ("idl_payloads", "idl-payloads.json"))
+                   if (out / name).is_file()}}
 
     def check_upgraded(self, so: str, result: dict, idl: str | None):
         info = pb.read_program(self.rpc, self.program)
@@ -214,11 +333,141 @@ class Scenario:
             assert entry["lamports"] >= self.rpc.rent(entry["size"]), "rent exempt"
 
 
+    def check_anchor_idl(self, result: dict, idl: str):
+        entry = pb.parse_anchor_idl(self.rpc.account(pb.anchor_idl_address(self.program)), "IDL account")
+        assert json.loads(zlib.decompress(entry["data"])) == json.loads(Path(idl).read_bytes()), "Anchor IDL content"
+        assert entry["authority"] == self.governance.treasury, entry["authority"]
+        assert entry["lamports"] >= self.rpc.rent(entry["size"]), "rent exempt"
+        resize = result["plan"]["idl"].get("resize")
+        if resize:
+            assert entry["size"] == resize["to"], (entry["size"], resize)
+        empty = pb.anchor_idl_empty_buffer(result["idl_buffer"], self.program)
+        assert self.rpc.account(result["idl_buffer"]) is None and self.rpc.account(empty) is None, "IDL buffers closed"
+
+
 def big_idl(path: Path, entries: int, seed: str):
     """An IDL whose zlib form exceeds what one proposal transaction may add to an account."""
     noise = [hashlib.sha256(f"{seed}{i}".encode()).hexdigest() for i in range(entries)]
     path.write_text(json.dumps({"address": "", "metadata": {"name": "big"}, "instructions": [], "docs": noise}))
     print(f"{path.name}: {len(pb.pack_idl(path.read_bytes()))} bytes packed")
+
+
+def multisig_scenarios(args, work: Path, rpc: pb.Rpc, keys: dict[str, pb.Keypair], governance: Governance,
+                       multisig: Multisig, program: str, label: str, mainnet_like: bool):
+    """Program n: upgrade authority the multisig's signer, Anchor IDL authority the treasury."""
+    refund, executor = keys["refund"].pubkey, keys["e"]
+    new_so, old_so = str(work / "new.so"), str(work / "old.so")
+    n = Scenario(work, args.image, rpc, program, keys, governance)
+    multisig.create()
+    info = pb.read_multisig(rpc, multisig.address)
+    assert (info["signer"], info["threshold"], info["owner_set_seqno"]) == (multisig.signer, 2, 0), info
+    assert pb.read_program(rpc, n.program)["authority"] == multisig.signer
+
+    # n1: the build outgrows the program data; the upgrade needs the executor's signature
+    before = pb.read_program(rpc, n.program)
+    result = n.propose(new_so, None, "n1", multisig, executor.pubkey)
+    artifact, extend = result["multisig"], result["plan"]["extend"]
+    assert extend and extend["mode"] == ("proposer" if mainnet_like else "proposal"), extend
+    extensions = [] if mainnet_like else [f"extend-{i}" for i in range(1, len(extend["steps"]) + 1)]
+    assert [e["name"] for e in artifact["transactions"]] == [*extensions, "upgrade"], artifact["transactions"]
+    assert [e["name"] for e in artifact["abort"]] == ["close-buffer"]
+    assert not (Path(result["out_dir"]) / "proposal.yaml").exists(), "no governance manifest for the upgrade"
+    assert (artifact["multisig"], artifact["signer"], artifact["threshold"], artifact["executor"]) == (
+        multisig.address, multisig.signer, 2, executor.pubkey), artifact
+    upgrade = artifact["transactions"][-1]
+    assert upgrade["accounts"][-1] == {"pubkey": executor.pubkey, "is_signer": True, "is_writable": False}
+    multisig.run(artifact["transactions"][:-1])
+    tx = multisig.propose(upgrade)
+    multisig.approve(tx)
+    multisig_json = str(Path(result["out_dir"]) / "multisig.json")
+    tool("check-multisig", "--rpc", RPC, "--transaction", tx, "--multisig-json", multisig_json, "--name", "upgrade")
+    tool("check-multisig", "--rpc", RPC, "--transaction", tx, "--multisig", multisig.address,
+         "--instruction", pb.encode_instruction_data(pb.multisig_entry_ix(upgrade)))
+    tampered = json.loads(json.dumps(artifact))
+    tampered["transactions"][-1]["accounts"][-1]["is_signer"] = False
+    pb.write_json(str(work / "n1-tampered.json"), tampered)
+    try:
+        tool("check-multisig", "--rpc", RPC, "--transaction", tx, "--multisig-json", str(work / "n1-tampered.json"),
+             "--name", "upgrade")
+        raise AssertionError("check-multisig passed a tampered entry")
+    except subprocess.CalledProcessError:
+        print("check-multisig refused the tampered entry, as expected")
+    try:
+        multisig.execute(tx, upgrade)
+        raise AssertionError("the upgrade executed without the executor")
+    except pb.Failure as e:
+        print(f"upgrade without the executor refused as expected: {str(e).splitlines()[0][:100]}")
+    assert pb.read_program(rpc, n.program)["hash"] == before["hash"]
+    multisig.execute(tx, upgrade, (executor,))
+    n.check_upgraded(new_so, result, None)
+    print(f"[{label}] n1: multisig upgrade with {len(extensions)} extension(s), executor required")
+
+    # n2: the IDL account holds more lamports than its rent and grows in one step; the verified-build
+    # record is paid by the multisig signer, which the handoff funds
+    result = n.propose(old_so, args.idl, "n2", multisig, executor.pubkey, verified_build=True)
+    idl = result["plan"]["idl"]
+    resize = idl["resize"]
+    assert idl["account"] == "anchor" and idl["mode"] == "update" and len(resize["steps"]) == 1, idl
+    assert resize["to"] > pb.ANCHOR_IDL_HEADER + idl["packed_bytes"], "grown to what its lamports pay for"
+    assert [e["name"] for e in result["multisig"]["transactions"]] == ["upgrade", "verified-build"]
+    record = result["plan"]["costs"]["verified_build_record_rent"]
+    assert rpc.balance(multisig.signer) == record, "the handoff funds the record's rent"
+    multisig.run(result["multisig"]["transactions"][:1], (executor,))
+    multisig.run(result["multisig"]["transactions"][1:])
+    groups = result["idl_payloads"]["idl"]
+    assert len(groups) == 2, [len(g) for g in groups]
+    governance.execute(groups)
+    n.check_upgraded(old_so, result, None)
+    n.check_anchor_idl(result, args.idl)
+    vb = rpc.account(pb.otter_verify_address(n.program, multisig.signer))
+    assert vb and vb["owner"] == pb.OTTER_VERIFY and rpc.balance(multisig.signer) == 0, "the signer paid the record"
+    print(f"[{label}] n2: IDL resized {resize['from']} -> {resize['to']}, verified-build record {pb.sol(record)} SOL")
+
+    # n3: a large IDL grows in two steps, the account reading empty between them; the upgrade is abandoned
+    large = work / "idl-m-large.json"
+    big_idl(large, 500, "m")
+    result = n.propose(new_so, str(large), "n3", multisig, executor.pubkey)
+    resize = result["plan"]["idl"]["resize"]
+    assert resize and len(resize["steps"]) >= 2 and resize["authority_rent"] > 0, resize
+    groups = result["idl_payloads"]["idl"]
+    assert len(groups) == len(resize["steps"]) + 1
+    assert result["idl_payloads"]["abort"] == groups[-1:], "the abort closes what the last transaction closes"
+    governance.execute(groups[:1])
+    assert pb.parse_anchor_idl(rpc.account(pb.anchor_idl_address(n.program)), "IDL")["data_length"] == 0
+    governance.execute(groups[1:])
+    n.check_anchor_idl(result, str(large))
+    treasury = rpc.balance(governance.treasury)
+    assert treasury == 0 or treasury >= rpc.rent(0), f"the IDL authority keeps {treasury}, below rent exemption"
+    before = rpc.balance(refund)
+    multisig.run(result["multisig"]["abort"])
+    assert rpc.account(result["program_buffer"]) is None
+    assert rpc.balance(refund) - before == result["plan"]["costs"]["program_buffer_rent"]
+    assert pb.read_program(rpc, n.program)["hash"] == pb.executable_hash(Path(old_so).read_bytes())
+    print(f"[{label}] n3: IDL resized in {len(resize['steps'])} steps, upgrade aborted through the multisig")
+
+    # n4: a smaller IDL fits the account, no resize
+    small = work / "idl-small.json"
+    result = n.propose(new_so, str(small), "n4", multisig, executor.pubkey)
+    assert not result["plan"]["idl"]["resize"] and len(result["idl_payloads"]["idl"]) == 1
+    multisig.run(result["multisig"]["transactions"], (executor,))
+    governance.execute(result["idl_payloads"]["idl"])
+    n.check_upgraded(new_so, result, None)
+    n.check_anchor_idl(result, str(small))
+
+    # a run that fails after writing the Anchor IDL buffers: close-buffers --program closes them
+    idl_account = rpc.account(pb.anchor_idl_address(n.program))
+    airdrop(rpc, keys["proposer"].pubkey, 5)
+    tool("write-idl-buffer", "--rpc", RPC, "--keypair", str(work / "proposer.json"), "--idl", str(large),
+         "--plan", str(work / "n3-plan.json"), "--buffer-keypair", str(work / "idl-buffer-keypair.json"),
+         "--out", str(work / "idl-buffer.txt"))
+    assert len(pb.find_anchor_idl_buffers(rpc, keys["proposer"].pubkey, n.program)) == 2, "IDL and empty buffers"
+    tool("close-buffers", "--rpc", RPC, "--keypair", str(work / "proposer.json"), "--refund-to", refund,
+         "--program", n.program)
+    tool("sweep", "--rpc", RPC, "--keypair", str(work / "proposer.json"), "--refund-to", refund)
+    assert not pb.find_anchor_idl_buffers(rpc, keys["proposer"].pubkey, n.program)
+    assert rpc.balance(keys["proposer"].pubkey) == 0
+    assert rpc.account(pb.anchor_idl_address(n.program)) == idl_account, "the IDL account is left alone"
+    print(f"[{label}] multisig scenarios passed")
 
 
 def run_suite(args, mainnet_like: bool):
@@ -228,20 +477,35 @@ def run_suite(args, mainnet_like: bool):
     (work / "runner-temp").mkdir()
     os.environ["RUNNER_TEMP"] = str(work / "runner-temp")
     for name, src in (("pm.so", args.pm_so), ("old.so", args.old_so), ("new.so", args.new_so),
-                      ("executor.so", args.executor_so)):
+                      ("executor.so", args.executor_so), ("msig.so", args.multisig_so),
+                      ("otter.so", args.otter_verify_so)):
         (work / name).write_bytes(Path(src).read_bytes())
-    keys = {k: pb.Keypair.generate() for k in ("proposer", "refund", "voter", "executor", "a", "b", "g")}
+    keys = {k: pb.Keypair.generate() for k in ("proposer", "refund", "voter", "executor", "a", "b", "g", "e",
+                                                "o1", "o2", "o3")}
     keys["proposer"].save(str(work / "proposer.json"))
     os.chmod(work / "proposer.json", 0o644)  # readable by the CLI container
     executor = keys["executor"].pubkey
     treasury = pb.find_pda([b"treasury"], executor)
     program_a, program_b, program_g = keys["a"].pubkey, keys["b"].pubkey, keys["g"].pubkey
+    multisig = Multisig(None, keys["voter"], [keys["o1"], keys["o2"], keys["o3"]], 2)
+    # n runs the builds' Anchor IDL instructions, so it sits at their declared program id, the only one an
+    # Anchor program runs at
+    program_n = json.loads(Path(args.idl).read_text())["address"]
+    # its Anchor IDL account, as liquid staking's: small, holding more lamports than its rent (paid at an
+    # older, higher rent), authority the treasury
+    needed = pb.ANCHOR_IDL_HEADER + len(pb.pack_idl(Path(args.idl).read_bytes()))
+    initial = json.dumps({"address": program_n, "metadata": {"name": "initial"}, "instructions": []})
+    idl_file = anchor_idl_account(work, program_n, treasury, initial.encode(), (needed + 300 + 128) * 6960 - 1234)
     validator = Validator(
         args.image, work,
-        # g starts as the 47800-byte Program Metadata binary and is upgraded to the 351576-byte build
-        [(program_a, "old.so", treasury), (program_b, "old.so", treasury), (program_g, "pm.so", treasury)],
-        [(pb.PROGRAM_METADATA, "pm.so"), (executor, "executor.so")],
-        [pb.FEATURE_EXTEND_PROGRAM_CHECKED] if mainnet_like else [])
+        # g starts as the 47800-byte Program Metadata binary and is upgraded to the 351576-byte build;
+        # n as the 269648-byte otter-verify binary
+        [(program_a, "old.so", treasury), (program_b, "old.so", treasury), (program_g, "pm.so", treasury),
+         (program_n, "otter.so", multisig.signer)],
+        [(pb.PROGRAM_METADATA, "pm.so"), (executor, "executor.so"), (MULTISIG_PROGRAM, "msig.so"),
+         (pb.OTTER_VERIFY, "otter.so")],
+        [pb.FEATURE_EXTEND_PROGRAM_CHECKED] if mainnet_like else [],
+        [(pb.anchor_idl_address(program_n), idl_file)])
     rpc = validator.rpc
     refund = keys["refund"].pubkey
     new_so, old_so = str(work / "new.so"), str(work / "old.so")
@@ -343,9 +607,23 @@ def run_suite(args, mainnet_like: bool):
         assert not pb.find_buffers(rpc, keys["proposer"].pubkey)
         assert rpc.balance(keys["proposer"].pubkey) == 0
 
+        airdrop(rpc, keys["voter"].pubkey, 5)
+        multisig.rpc = rpc
+        multisig_scenarios(args, work, rpc, keys, governance, multisig, program_n, label, mainnet_like)
+
         print(f"\n[{label}] ALL SCENARIOS PASSED (work dir {work})\n")
     finally:
         validator.stop()
+
+
+def mainnet_program(address: str, path: str | None) -> str:
+    """The program's code as mainnet runs it (its program data after the header), cached at `path`."""
+    target = Path(path) if path else Path(tempfile.gettempdir()) / f"pb-test-{address}.so"
+    if not target.is_file():
+        data = pb.Rpc("https://api.mainnet-beta.solana.com").account(pb.programdata_address(address))["data"]
+        target.write_bytes(data[pb.BPF_PROGRAMDATA_HEADER:])
+        print(f"dumped {address} from mainnet to {target}")
+    return str(target)
 
 
 def main():
@@ -356,8 +634,12 @@ def main():
     p.add_argument("--new-so", required=True)
     p.add_argument("--idl", required=True)
     p.add_argument("--image", default="solanafoundation/solana-verifiable-build:4.0.3")
+    p.add_argument("--multisig-so", help=f"{MULTISIG_PROGRAM}, dumped from mainnet when missing")
+    p.add_argument("--otter-verify-so", help=f"{pb.OTTER_VERIFY}, dumped from mainnet when missing")
     p.add_argument("--only", choices=("mainnet", "all"), default=None)
     args = p.parse_args()
+    args.multisig_so = mainnet_program(MULTISIG_PROGRAM, args.multisig_so)
+    args.otter_verify_so = mainnet_program(pb.OTTER_VERIFY, args.otter_verify_so)
     if args.only != "all":
         run_suite(args, mainnet_like=True)
     if args.only != "mainnet":

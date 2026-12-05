@@ -22,7 +22,7 @@ import tomllib
 import urllib.error
 import urllib.request
 import zlib
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 SYSTEM_PROGRAM = "11111111111111111111111111111111"
@@ -32,7 +32,23 @@ PROGRAM_METADATA = "ProgM6JCCvbYkfKqJYHePx4xxSUSqJp7rh8Lyv7nk7S"
 SPL_GOVERNANCE = "GovMaiHfpVPw8BAM1mbdzgmSZYDw2tdP32J2fapoQoYs"
 SYSVAR_RENT = "SysvarRent111111111111111111111111111111111"
 ANCHOR_IDL_IX_TAG = struct.pack("<Q", 0x0A69E9A778BCF440)  # anchor_lang::idl::IDL_IX_TAG
-ANCHOR_IDL_CLOSE = 5  # IdlInstruction::Close
+# IdlInstruction variants
+ANCHOR_IDL_CREATE_BUFFER = 1
+ANCHOR_IDL_WRITE = 2
+ANCHOR_IDL_SET_BUFFER = 3
+ANCHOR_IDL_SET_AUTHORITY = 4
+ANCHOR_IDL_CLOSE = 5
+ANCHOR_IDL_RESIZE = 6
+# IdlAccount is #[account("internal")]: its discriminator is of "internal:IdlAccount", not "account:..."
+ANCHOR_IDL_DISCRIMINATOR = hashlib.sha256(b"internal:IdlAccount").digest()[:8]
+ANCHOR_IDL_HEADER = 44  # discriminator, authority, u32 data_len, then the zlib JSON
+ANCHOR_IDL_RESIZE_LIMIT = 10_000  # IdlResize grows the account by at most this much per call
+ANCHOR_IDL_WRITE_CHUNK = 900
+# the empty IDL buffer, created with this seed from the IDL buffer's address so that it needs no keypair
+ANCHOR_IDL_EMPTY_SEED = "empty"
+# Serum multisig (coral-xyz/multisig) accounts
+MULTISIG_DISCRIMINATOR = hashlib.sha256(b"account:Multisig").digest()[:8]
+MULTISIG_TRANSACTION_DISCRIMINATOR = hashlib.sha256(b"account:Transaction").digest()[:8]
 OTTER_VERIFY = "verifycLy8mB96wd9wqq3WDXQwM4oU6r42Th37Db9fC"  # the explorer's verified-build records
 OTTER_VERIFY_INITIALIZE = bytes([175, 175, 109, 31, 13, 152, 155, 237])
 OTTER_VERIFY_UPDATE = bytes([219, 200, 88, 176, 158, 63, 253, 127])
@@ -133,13 +149,22 @@ def _on_curve(point: bytes) -> bool:
     return pow(x2, (_P - 1) // 2, _P) == 1
 
 
+def create_program_address(seeds: list[bytes], program: str) -> str | None:
+    """The address of exactly these seeds, None when it is on the curve."""
+    h = hashlib.sha256(b"".join(seeds) + pubkey_bytes(program) + b"ProgramDerivedAddress").digest()
+    return None if _on_curve(h) else b58encode(h)
+
+
 def find_pda(seeds: list[bytes], program: str) -> str:
-    prog = pubkey_bytes(program)
     for bump in range(255, -1, -1):
-        h = hashlib.sha256(b"".join(seeds) + bytes([bump]) + prog + b"ProgramDerivedAddress").digest()
-        if not _on_curve(h):
-            return b58encode(h)
+        address = create_program_address([*seeds, bytes([bump])], program)
+        if address:
+            return address
     raise Failure(f"no PDA for seeds {seeds!r}")
+
+
+def create_with_seed(base: str, seed: str, owner: str) -> str:
+    return b58encode(hashlib.sha256(pubkey_bytes(base) + seed.encode() + pubkey_bytes(owner)).digest())
 
 
 def programdata_address(program: str) -> str:
@@ -307,6 +332,14 @@ def ix_create_account(payer: str, new: str, lamports: int, space: int, owner: st
     return Ix(SYSTEM_PROGRAM, (signer(payer, True), signer(new, True)), data, f"System create account {new}")
 
 
+def ix_create_account_with_seed(payer: str, base: str, seed: str, lamports: int, space: int, owner: str) -> Ix:
+    new = create_with_seed(base, seed, owner)
+    data = (struct.pack("<I", 3) + pubkey_bytes(base) + struct.pack("<Q", len(seed.encode())) + seed.encode()
+            + struct.pack("<QQ", lamports, space) + pubkey_bytes(owner))
+    return Ix(SYSTEM_PROGRAM, (signer(payer, True), rw(new), signer(base)), data,
+              f"System create account {new} (seed {seed!r} of {base})")
+
+
 def ix_compute_unit_limit(units: int) -> Ix:
     return Ix(COMPUTE_BUDGET, (), struct.pack("<BI", 2, units))
 
@@ -335,6 +368,48 @@ def ix_anchor_idl_close(program: str, authority: str, destination: str) -> Ix:
     idl = anchor_idl_address(program)
     return Ix(program, (rw(idl), signer(authority), rw(destination)), ANCHOR_IDL_IX_TAG + bytes([ANCHOR_IDL_CLOSE]),
               f"Anchor IdlCloseAccount {idl} of {program}, lamports to {destination}")
+
+
+# Anchor's built-in IDL instructions on IDL buffers (accounts owned by the program, laid out as its IDL
+# account) and on the IDL account itself.
+
+
+def anchor_idl_empty_buffer(buffer: str, program: str) -> str:
+    return create_with_seed(buffer, ANCHOR_IDL_EMPTY_SEED, program)
+
+
+def ix_anchor_idl_create_buffer(program: str, buffer: str, authority: str) -> Ix:
+    return Ix(program, (rw(buffer), signer(authority)), ANCHOR_IDL_IX_TAG + bytes([ANCHOR_IDL_CREATE_BUFFER]),
+              f"Anchor IdlCreateBuffer {buffer} of {program}, authority {authority}")
+
+
+def ix_anchor_idl_write(program: str, buffer: str, authority: str, chunk: bytes) -> Ix:
+    data = ANCHOR_IDL_IX_TAG + bytes([ANCHOR_IDL_WRITE]) + struct.pack("<I", len(chunk)) + chunk
+    return Ix(program, (rw(buffer), signer(authority)), data, f"Anchor IdlWrite {len(chunk)} bytes into {buffer}")
+
+
+def ix_anchor_idl_set_authority(program: str, account: str, authority: str, new_authority: str) -> Ix:
+    data = ANCHOR_IDL_IX_TAG + bytes([ANCHOR_IDL_SET_AUTHORITY]) + pubkey_bytes(new_authority)
+    return Ix(program, (rw(account), signer(authority)), data,
+              f"Anchor IdlSetAuthority of {account} to {new_authority}")
+
+
+def ix_anchor_idl_set_buffer(program: str, buffer: str, authority: str) -> Ix:
+    idl = anchor_idl_address(program)
+    return Ix(program, (rw(buffer), rw(idl), signer(authority)), ANCHOR_IDL_IX_TAG + bytes([ANCHOR_IDL_SET_BUFFER]),
+              f"Anchor IdlSetBuffer of {idl} from buffer {buffer}")
+
+
+def ix_anchor_idl_resize(program: str, authority: str, data_len: int) -> Ix:
+    idl = anchor_idl_address(program)
+    data = ANCHOR_IDL_IX_TAG + bytes([ANCHOR_IDL_RESIZE]) + struct.pack("<Q", data_len)
+    return Ix(program, (rw(idl), signer(authority, True), ro(SYSTEM_PROGRAM)), data,
+              f"Anchor IdlResize {idl} to {data_len} bytes, rent from {authority}")
+
+
+def ix_anchor_idl_close_buffer(program: str, buffer: str, authority: str, destination: str) -> Ix:
+    return Ix(program, (rw(buffer), signer(authority), rw(destination)), ANCHOR_IDL_IX_TAG + bytes([ANCHOR_IDL_CLOSE]),
+              f"Anchor IdlCloseAccount buffer {buffer} of {program}, lamports to {destination}")
 
 
 def otter_verify_address(program: str, uploader: str) -> str:
@@ -788,6 +863,71 @@ def read_governance(rpc: Rpc, governance: str) -> dict:
     return info
 
 
+def parse_anchor_idl(account: dict, address: str) -> dict:
+    """An Anchor IDL account or IDL buffer: they share the IdlAccount layout."""
+    data = account["data"]
+    if len(data) < ANCHOR_IDL_HEADER or data[:8] != ANCHOR_IDL_DISCRIMINATOR:
+        raise Failure(f"{address} is not an Anchor IDL account")
+    (length,) = struct.unpack_from("<I", data, 40)
+    return {"authority": b58encode(data[8:40]), "data_length": length, "data": data[ANCHOR_IDL_HEADER:][:length],
+            "size": len(data), "lamports": account["lamports"]}
+
+
+def anchor_idl_content(entry: dict) -> bytes:
+    """The IDL JSON, or an empty object when the account holds none (as a partly executed proposal leaves it)."""
+    try:
+        return zlib.decompress(entry["data"])
+    except zlib.error:
+        return b"{}"
+
+
+def read_multisig(rpc: Rpc, address: str) -> dict:
+    """A Serum multisig: Anchor account of owners, threshold, nonce, ownerSetSeqno. Its signer is the address
+    of the seeds [multisig, nonce] under the program that owns the account."""
+    account = rpc.account(address)
+    if account is None:
+        raise Failure(f"multisig {address} does not exist")
+    data = account["data"]
+    if data[:8] != MULTISIG_DISCRIMINATOR:
+        raise Failure(f"{address} is not a multisig account")
+    (count,) = struct.unpack_from("<I", data, 8)
+    owners = [b58encode(data[12 + 32 * i:44 + 32 * i]) for i in range(count)]
+    threshold, nonce, seqno = struct.unpack_from("<QBI", data, 12 + 32 * count)
+    signer_key = create_program_address([pubkey_bytes(address), bytes([nonce])], account["owner"])
+    if signer_key is None:
+        raise Failure(f"multisig {address}: nonce {nonce} gives no signer address")
+    return {"multisig": address, "program": account["owner"], "owners": owners, "threshold": threshold,
+            "nonce": nonce, "owner_set_seqno": seqno, "signer": signer_key}
+
+
+def read_multisig_transaction(rpc: Rpc, address: str) -> dict:
+    """multisig, programId, accounts Vec<(pubkey, isSigner, isWritable)>, data, signers Vec<bool>, didExecute,
+    ownerSetSeqno."""
+    account = rpc.account(address)
+    if account is None:
+        raise Failure(f"multisig transaction {address} does not exist")
+    data = account["data"]
+    if data[:8] != MULTISIG_TRANSACTION_DISCRIMINATOR:
+        raise Failure(f"{address} is not a multisig transaction account")
+    multisig, program = b58encode(data[8:40]), b58encode(data[40:72])
+    (count,) = struct.unpack_from("<I", data, 72)
+    offset = 76
+    metas = []
+    for _ in range(count):
+        metas.append(Meta(b58encode(data[offset:offset + 32]), bool(data[offset + 32]), bool(data[offset + 33])))
+        offset += 34
+    (size,) = struct.unpack_from("<I", data, offset)
+    ix_data = data[offset + 4:offset + 4 + size]
+    offset += 4 + size
+    (count,) = struct.unpack_from("<I", data, offset)
+    signers = [bool(b) for b in data[offset + 4:offset + 4 + count]]
+    offset += 4 + count
+    did_execute = bool(data[offset])
+    (seqno,) = struct.unpack_from("<I", data, offset + 1)
+    return {"owner": account["owner"], "multisig": multisig, "ix": Ix(program, tuple(metas), ix_data),
+            "signers": signers, "did_execute": did_execute, "owner_set_seqno": seqno}
+
+
 
 
 def write_json(path: str, value):
@@ -819,7 +959,7 @@ def canonical_json(raw: bytes) -> str:
 
 
 SETTING_KEYS = ("library-name", "base-image", "solana-verify-version", "cargo-args", "idl", "anchor-image",
-                "idl-rust-toolchain", "idl-committed", "close-anchor-idl")
+                "idl-rust-toolchain", "idl-committed", "close-anchor-idl", "idl-account")
 
 
 def crate_version(workspace: Path, library: str) -> str:
@@ -899,6 +1039,13 @@ def cmd_settings(args):
     if close not in ("", "true", "false"):
         raise Failure(f"close-anchor-idl {resolved['close-anchor-idl']!r} must be true or false")
     resolved["close-anchor-idl"] = "true" if close == "true" else ""
+    # empty for the default, so the settings of a Program Metadata program read as before
+    account = resolved["idl-account"].strip().lower()
+    if account not in ("", "program-metadata", "anchor"):
+        raise Failure(f"idl-account {resolved['idl-account']!r} must be program-metadata or anchor")
+    resolved["idl-account"] = "anchor" if account == "anchor" else ""
+    if resolved["idl-account"] and resolved["close-anchor-idl"]:
+        raise Failure("close-anchor-idl would close the Anchor IDL account that idl-account = anchor publishes to")
     if resolved["idl-rust-toolchain"] and not re.fullmatch(r"[A-Za-z0-9._-]+", resolved["idl-rust-toolchain"]):
         raise Failure(f"idl-rust-toolchain {resolved['idl-rust-toolchain']!r} is not a rustup toolchain name")
 
@@ -919,7 +1066,7 @@ def cmd_settings(args):
     write_json(args.out, out)
     github_output(commit=commit, library_name=resolved["library-name"], base_image=resolved["base-image"],
                   solana_verify_version=resolved["solana-verify-version"], idl=idl,
-                  anchor_image=resolved["anchor-image"])
+                  anchor_image=resolved["anchor-image"], idl_account=resolved["idl-account"] or "program-metadata")
 
 
 def cmd_build(args):
@@ -1077,11 +1224,18 @@ def cmd_idl_compare(args):
             if not result["committed"]["equal"]:
                 annotate("warning", f"The committed IDL {committed} differs from the one generated from this "
                                     f"commit, which is what gets published: {result['committed']['changes']}")
-    entry = read_pm_account(Rpc(args.rpc), canonical_metadata_address(args.program), prefunded_ok=True)
-    if entry is None:
+    if settings.get("idl-account") == "anchor":
+        address = anchor_idl_address(args.program)
+        account = Rpc(args.rpc).account(address)
+        content = (anchor_idl_content(parse_anchor_idl(account, address))
+                   if account is not None and account["owner"] == args.program else None)
+    else:
+        entry = read_pm_account(Rpc(args.rpc), canonical_metadata_address(args.program), prefunded_ok=True)
+        content = None if entry is None else unpack_pm_content(entry)
+    if content is None:
         result["onchain"] = {"missing": True}
     else:
-        result["onchain"] = compare_idl(raw, unpack_pm_content(entry), "on chain", out_dir / "idl-onchain.diff")
+        result["onchain"] = compare_idl(raw, content, "on chain", out_dir / "idl-onchain.diff")
     write_json(str(out_dir / "idl-compare.json"), result)
     log(json.dumps(result, indent=2))
 
@@ -1132,7 +1286,13 @@ def idl_comparison_section(compare: dict, out_dir: Path) -> list[str]:
 def cmd_onchain(args):
     rpc = Rpc(args.rpc)
     info = read_program(rpc, args.program)
-    if args.governance:
+    if args.multisig:
+        info["multisig"] = read_multisig(rpc, args.multisig)
+        if info["authority"] != info["multisig"]["signer"]:
+            raise Failure(f"upgrade authority of {args.program} is {info['authority']}, not the signer "
+                          f"{info['multisig']['signer']} of multisig {args.multisig}")
+        info["signer"] = info["authority"]
+    elif args.governance:
         info["governance"] = read_governance(rpc, args.governance)
         treasury = info["governance"]["native_treasury"]
         if info["authority"] not in (treasury, args.governance):
@@ -1144,7 +1304,7 @@ def cmd_onchain(args):
             raise Failure(f"upgrade authority is {info['authority']}, expected {args.upgrade_authority}")
         info["signer"] = info["authority"]
     else:
-        raise Failure("--governance or --upgrade-authority is required")
+        raise Failure("--governance, --multisig or --upgrade-authority is required")
     info["extend_program_checked"] = feature_active(rpc, FEATURE_EXTEND_PROGRAM_CHECKED)
     anchor_idl = anchor_idl_address(args.program)
     anchor_account = rpc.account(anchor_idl)
@@ -1152,6 +1312,25 @@ def cmd_onchain(args):
     if anchor_account is not None and anchor_account["owner"] == args.program:
         info["anchor_idl"].update({"authority": b58encode(anchor_account["data"][8:40]),
                                    "lamports": anchor_account["lamports"]})
+    if args.idl_account == "anchor":
+        if anchor_account is None or anchor_account["owner"] != args.program:
+            raise Failure(f"idl-account = anchor: {args.program} has no Anchor IDL account at {anchor_idl}; "
+                          "creating one is not supported")
+        entry = parse_anchor_idl(anchor_account, anchor_idl)
+        idl_governance = args.idl_governance or args.governance
+        if idl_governance:
+            info["idl_governance"] = read_governance(rpc, idl_governance)
+            info["idl_authority"] = info["idl_governance"]["native_treasury"]
+        elif args.idl_authority:
+            info["idl_authority"] = args.idl_authority
+        else:
+            raise Failure("idl-account = anchor needs idl-governance, whose native treasury holds the IDL authority")
+        if entry["authority"] != info["idl_authority"]:
+            raise Failure(f"the Anchor IDL account {anchor_idl} belongs to {entry['authority']}, not "
+                          f"{info['idl_authority']}" + (f", the treasury of {idl_governance}" if idl_governance else ""))
+        info["idl_account"] = "anchor"
+        info["anchor_idl"].update({"size": entry["size"], "data_length": entry["data_length"],
+                                   "canonical_json_sha256": canonical_json(anchor_idl_content(entry))})
     record = otter_verify_address(args.program, info["signer"])
     signer_account = rpc.account(info["signer"])
     info["verified_build"] = {"address": record, "exists": rpc.account(record) is not None,
@@ -1170,6 +1349,84 @@ def cmd_onchain(args):
     log(json.dumps(info, indent=2))
 
 
+def anchor_idl_resize(rpc: Rpc, size: int, lamports: int, needed: int) -> dict | None:
+    """How the Anchor IDL account grows to `needed` bytes, or None when it is large enough.
+
+    IdlResize takes rent(new size) - lamports from its authority and panics when the account holds more, as one
+    paid at an older, higher rent does: the account then grows to the size its lamports pay for. The proposer
+    prefunds the account to the rent of the first step, so that step takes nothing; later steps, each at most
+    ANCHOR_IDL_RESIZE_LIMIT bytes, take the rest from the authority."""
+    if needed <= size:
+        return None
+    target = needed
+    if rpc.rent(target) < lamports:
+        per_byte = rpc.rent(1) - rpc.rent(0)
+        target = max(needed, -(-(lamports - rpc.rent(0)) // per_byte))
+        while rpc.rent(target) < lamports:
+            target += 1
+    limit = ANCHOR_IDL_RESIZE_LIMIT
+    steps = [min(size + i * limit, target) for i in range(1, -(-(target - size) // limit) + 1)]
+    first = rpc.rent(steps[0])
+    if first < lamports:
+        raise Failure(f"the Anchor IDL account holds {sol(lamports)} SOL, more than the rent of {steps[0]} bytes, "
+                      f"the most one IdlResize grows it to: IdlResize cannot grow it")
+    return {"from": size, "to": target, "steps": steps, "account_rent": first - lamports,
+            "authority_rent": rpc.rent(target) - first}
+
+
+def rent_topup(balance: int, need: int, rent_exempt: int) -> int:
+    """What a system account holding `balance` must receive to pay `need`, so that it is empty or rent
+    exempt both after the transfer and after paying (the runtime refuses a rent-paying system account)."""
+    after = balance - need
+    if after == 0 or after >= rent_exempt:
+        return 0
+    if after < 0 and need >= rent_exempt:
+        return -after
+    return need + rent_exempt - balance
+
+
+def verified_build_ix(onchain: dict, settings: dict, repository: str) -> Ix:
+    vb = onchain.get("verified_build") or {}
+    if not vb.get("uploader_is_system"):
+        raise Failure(f"--verified-build: the upgrade authority {onchain['signer']} cannot pay the record's rent; "
+                      "only a native treasury (a system account) can")
+    return ix_otter_verify(onchain["program"], onchain["signer"], vb.get("exists", False),
+                           settings["solana-verify-version"], f"https://github.com/{repository}",
+                           settings["commit"], pinned_build_argv(settings)[2:], onchain["last_deploy_slot"])
+
+
+def verified_build_funding(rpc: Rpc, onchain: dict, record: Ix) -> int:
+    """The lamports a multisig signer needs to pay the record's rent. A native treasury holds SOL; the
+    multisig signer holds none, and the multisig cannot move any into it, so the proposer prefunds it."""
+    size = len(record.data) + 65  # the record: discriminator, program, signer, the params, bump
+    existing = rpc.account(record.accounts[0].pubkey)
+    need = max(0, rpc.rent(size) - (existing["lamports"] if existing else 0))
+    return rent_topup(rpc.balance(onchain["signer"]), need, rpc.rent(0)) if need else 0
+
+
+def anchor_idl_plan(rpc: Rpc, onchain: dict, raw: bytes, packed: bytes) -> tuple[dict, dict]:
+    """The IDL entry of the plan and its costs, for the program's Anchor IDL account."""
+    anchor = onchain["anchor_idl"]
+    idl = {"account": "anchor", "bytes": len(raw), "packed_bytes": len(packed),
+           "sha256": hashlib.sha256(raw).hexdigest(), "canonical_json_sha256": canonical_json(raw),
+           "address": anchor["address"], "authority": onchain["idl_authority"], "mode": "update"}
+    if idl["canonical_json_sha256"] == anchor["canonical_json_sha256"]:
+        idl["mode"] = "unchanged"
+        return idl, {}
+    costs = {"idl_buffer_rent": rpc.rent(ANCHOR_IDL_HEADER + len(packed))}
+    idl["resize"] = anchor_idl_resize(rpc, anchor["size"], anchor["lamports"], ANCHOR_IDL_HEADER + len(packed))
+    if idl["resize"]:
+        costs["idl_empty_buffer_rent"] = rpc.rent(ANCHOR_IDL_HEADER)
+        extra = idl["resize"]["account_rent"] + idl["resize"]["authority_rent"]
+        if extra:
+            costs["idl_account_extra_rent"] = extra
+        reserve = max(0, rpc.rent(0) - rpc.balance(idl["authority"])) if idl["resize"]["authority_rent"] else 0
+        if reserve:
+            # the authority pays the later steps and must stay rent exempt: what it keeps after them
+            costs["idl_authority_rent_reserve"] = reserve
+    return idl, costs
+
+
 def cmd_plan(args):
     """Funding needed by the write job, from the built artifacts and the chain."""
     rpc = Rpc(args.rpc)
@@ -1185,7 +1442,17 @@ def cmd_plan(args):
         costs["program_extend_rent"] = extend["rent"]
         txs += 1
     idl = None
-    if args.idl and Path(args.idl).is_file():
+    if args.idl and Path(args.idl).is_file() and onchain.get("idl_account") == "anchor":
+        raw = Path(args.idl).read_bytes()
+        packed = pack_idl(raw)
+        idl, idl_costs = anchor_idl_plan(rpc, onchain, raw, packed)
+        costs.update(idl_costs)
+        if idl["mode"] != "unchanged":
+            txs += 1 + -(-len(packed) // ANCHOR_IDL_WRITE_CHUNK)
+    elif args.idl and Path(args.idl).is_file():
+        if onchain.get("multisig"):
+            raise Failure("a multisig upgrade authority cannot sign the Program Metadata IDL's proposal, whose data "
+                          "transaction holds several instructions: set idl-account = anchor, or idl = none")
         raw = Path(args.idl).read_bytes()
         packed = pack_idl(raw)
         idl = {"bytes": len(raw), "packed_bytes": len(packed), "sha256": hashlib.sha256(raw).hexdigest(),
@@ -1203,6 +1470,13 @@ def cmd_plan(args):
             if rent:
                 costs["idl_metadata_rent" if idl["mode"] == "create" else "idl_metadata_extra_rent"] = rent
             txs += 3 + -(-len(packed) // PM_WRITE_CHUNK)
+    if onchain.get("multisig") and args.verified_build:
+        if not args.settings:
+            raise Failure("--verified-build with a multisig needs --settings and --repository to size the record")
+        record = verified_build_ix(onchain, read_json(args.settings), args.repository)
+        funding = verified_build_funding(rpc, onchain, record)
+        if funding:
+            costs["verified_build_record_rent"] = funding
     txs += 1  # handoff
     costs["fees_estimate"] = txs * per_tx + FEE_MARGIN_LAMPORTS
     cli_messages = 1 + -(-len(code) // CLI_CHECK_WRITE_CHUNK)
@@ -1213,7 +1487,7 @@ def cmd_plan(args):
         costs["solana_cli_balance_check"] = cli_check - sum(costs.values())
     required = sum(costs.values())
     refundable = (costs["program_buffer_rent"] + costs.get("idl_buffer_rent", 0)
-                  + costs.get("solana_cli_balance_check", 0))
+                  + costs.get("idl_empty_buffer_rent", 0) + costs.get("solana_cli_balance_check", 0))
     plan = {
         "program": onchain["program"],
         "built_hash": built_hash,
@@ -1265,7 +1539,57 @@ def cmd_verify_buffer(args):
     log(f"buffer {args.buffer}: hash {buffer['hash']} matches the build, authority {buffer['authority']}")
 
 
+def write_anchor_idl_buffer(args, plan: dict):
+    """An Anchor IDL buffer holding the packed IDL, plus, when the IDL account must grow, an empty one: IdlResize
+    grows only an IDL account whose data_len is 0, so the proposal first sets the empty buffer on it."""
+    rpc = Rpc(args.rpc)
+    payer = Keypair.load(args.keypair)
+    raw = Path(args.idl).read_bytes()
+    if hashlib.sha256(raw).hexdigest() != plan["idl"]["sha256"]:
+        raise Failure(f"{args.idl} is not the IDL of the plan")
+    packed = pack_idl(raw)
+    program = plan["program"]
+    buffer = Keypair.generate()
+    buffer.save(args.buffer_keypair)
+    size = ANCHOR_IDL_HEADER + len(packed)
+    rent = rpc.rent(size)
+    log(f"Anchor IDL buffer {buffer.pubkey}: {len(packed)} bytes packed, rent {sol(rent)} SOL")
+    ixs = [ix_create_account(payer.pubkey, buffer.pubkey, rent, size, program),
+           ix_anchor_idl_create_buffer(program, buffer.pubkey, payer.pubkey)]
+    empty = anchor_idl_empty_buffer(buffer.pubkey, program) if plan["idl"].get("resize") else None
+    if empty:
+        ixs += [ix_create_account_with_seed(payer.pubkey, buffer.pubkey, ANCHOR_IDL_EMPTY_SEED,
+                                            rpc.rent(ANCHOR_IDL_HEADER), ANCHOR_IDL_HEADER, program),
+                ix_anchor_idl_create_buffer(program, empty, payer.pubkey)]
+    send_and_confirm(rpc, payer, ixs, (buffer,), args.compute_unit_price, "create Anchor IDL buffer")
+    for offset in range(0, len(packed), ANCHOR_IDL_WRITE_CHUNK):
+        send_and_confirm(rpc, payer, [ix_anchor_idl_write(program, buffer.pubkey, payer.pubkey,
+                                                          packed[offset:offset + ANCHOR_IDL_WRITE_CHUNK])],
+                         (), args.compute_unit_price, f"Anchor IDL write at {offset}")
+    check_anchor_idl_buffer(rpc, program, buffer.pubkey, packed, payer.pubkey)
+    if empty:
+        check_anchor_idl_buffer(rpc, program, empty, b"", payer.pubkey)
+    Path(args.out).write_text(buffer.pubkey + "\n")
+    github_output(idl_buffer=buffer.pubkey)
+
+
+def check_anchor_idl_buffer(rpc: Rpc, program: str, address: str, packed: bytes, authority: str):
+    account = rpc.account(address)
+    if account is None or account["owner"] != program:
+        raise Failure(f"Anchor IDL buffer {address} is missing or not owned by {program}")
+    entry = parse_anchor_idl(account, address)
+    if entry["data"] != packed:
+        raise Failure(f"Anchor IDL buffer {address} content differs from the built IDL")
+    if entry["authority"] != authority:
+        raise Failure(f"Anchor IDL buffer {address} authority is {entry['authority']}, expected {authority}")
+    log(f"Anchor IDL buffer {address}: {len(packed)} bytes match, authority {authority}")
+
+
 def cmd_write_idl_buffer(args):
+    plan = read_json(args.plan) if args.plan else {}
+    if (plan.get("idl") or {}).get("account") == "anchor":
+        write_anchor_idl_buffer(args, plan)
+        return
     rpc = Rpc(args.rpc)
     payer = Keypair.load(args.keypair)
     packed = pack_idl(Path(args.idl).read_bytes())
@@ -1323,8 +1647,8 @@ def check_idl_buffer(rpc: Rpc, address: str, packed: bytes, authority: str):
 
 
 def cmd_handoff(args):
-    """One transaction: both buffers to the upgrade authority, the rent the proposal's
-    instructions need (IDL account, program data extension) prefunded."""
+    """One transaction: the buffers to the upgrade authority (an Anchor IDL buffer to the IDL authority), the
+    rent the proposals' instructions need (IDL account, program data extension, verified-build record) prefunded."""
     rpc = Rpc(args.rpc)
     payer = Keypair.load(args.keypair)
     plan = read_json(args.plan)
@@ -1340,18 +1664,57 @@ def cmd_handoff(args):
         if extend["rent"]:
             ixs.append(ix_transfer(payer.pubkey, current["programdata"], extend["rent"]))
     idl = plan.get("idl")
-    if args.idl_buffer and idl and idl["mode"] != "unchanged":
+    anchor = bool(idl and idl.get("account") == "anchor")
+    if args.idl_buffer and idl and idl["mode"] != "unchanged" and anchor:
+        ixs += anchor_idl_handoff(rpc, payer.pubkey, plan, onchain, args.idl_buffer)
+    elif args.idl_buffer and idl and idl["mode"] != "unchanged":
         ixs.append(ix_pm_set_authority(args.idl_buffer, payer.pubkey, authority))
         prefund = max(0, rpc.rent(PM_HEADER + idl["packed_bytes"]) - rpc.balance(idl["metadata"]))
         if prefund:
             ixs.append(ix_transfer(payer.pubkey, idl["metadata"], prefund))
+    if onchain.get("multisig") and args.verified_build:
+        if not args.settings:
+            raise Failure("--verified-build with a multisig needs --settings and --repository to size the record")
+        record = verified_build_ix(onchain, read_json(args.settings), args.repository)
+        funding = verified_build_funding(rpc, onchain, record)
+        if funding:
+            ixs.append(ix_transfer(payer.pubkey, authority, funding))
     send_and_confirm(rpc, payer, ixs, (), args.compute_unit_price, "hand buffers to the upgrade authority")
     buffer = read_bpf_buffer(rpc, args.program_buffer)
     if buffer is None or buffer["authority"] != authority or buffer["hash"] != plan["built_hash"]:
         raise Failure(f"after the handoff buffer {args.program_buffer} reads {buffer}")
-    if args.idl_buffer and idl and idl["mode"] != "unchanged":
+    if args.idl_buffer and idl and idl["mode"] != "unchanged" and anchor:
+        packed = pack_idl(Path(args.idl).read_bytes())
+        check_anchor_idl_buffer(rpc, plan["program"], args.idl_buffer, packed, idl["authority"])
+        if idl.get("resize"):
+            check_anchor_idl_buffer(rpc, plan["program"], anchor_idl_empty_buffer(args.idl_buffer, plan["program"]),
+                                    b"", idl["authority"])
+    elif args.idl_buffer and idl and idl["mode"] != "unchanged":
         check_idl_buffer(rpc, args.idl_buffer, pack_idl(Path(args.idl).read_bytes()), authority)
     log(f"handed off to {authority}")
+
+
+def anchor_idl_handoff(rpc: Rpc, payer: str, plan: dict, onchain: dict, idl_buffer: str) -> list[Ix]:
+    """The IDL buffers to the IDL authority, and the rent the IDL proposal's IdlResize needs, prefunded."""
+    program, idl = plan["program"], plan["idl"]
+    account = rpc.account(idl["address"])
+    if account is None or account["owner"] != program:
+        raise Failure(f"the Anchor IDL account {idl['address']} is gone since the plan; start a new run")
+    current = parse_anchor_idl(account, idl["address"])
+    resize = anchor_idl_resize(rpc, current["size"], current["lamports"], ANCHOR_IDL_HEADER + idl["packed_bytes"])
+    if current["authority"] != idl["authority"] or resize != idl.get("resize"):
+        raise Failure(f"the Anchor IDL account changed since the plan: authority {current['authority']}, it now needs "
+                      f"resize {resize}, the plan and the proposal carry {idl.get('resize')}; start a new run")
+    ixs = [ix_anchor_idl_set_authority(program, idl_buffer, payer, idl["authority"])]
+    if resize:
+        ixs.append(ix_anchor_idl_set_authority(program, anchor_idl_empty_buffer(idl_buffer, program), payer,
+                                               idl["authority"]))
+        if resize["account_rent"]:
+            ixs.append(ix_transfer(payer, idl["address"], resize["account_rent"]))
+        if resize["authority_rent"]:
+            reserve = max(0, rpc.rent(0) - rpc.balance(idl["authority"]))
+            ixs.append(ix_transfer(payer, idl["authority"], resize["authority_rent"] + reserve))
+    return ixs
 
 
 def cmd_load_key(args):
@@ -1385,16 +1748,36 @@ def find_buffers(rpc: Rpc, authority: str) -> list[dict]:
     return [{**a, "kind": "bpf"} for a in bpf] + [{**a, "kind": "program-metadata"} for a in pm]
 
 
+def find_anchor_idl_buffers(rpc: Rpc, authority: str, program: str) -> list[dict]:
+    """The program's Anchor IDL buffers whose authority is `authority`, never its IDL account."""
+    found = rpc.program_accounts(program, [
+        {"memcmp": {"offset": 0, "bytes": b58encode(ANCHOR_IDL_DISCRIMINATOR)}},
+        {"memcmp": {"offset": 8, "bytes": authority}},
+    ])
+    return [{**a, "kind": "anchor-idl"} for a in found if a["pubkey"] != anchor_idl_address(program)]
+
+
 def cmd_close_buffers(args):
     rpc = Rpc(args.rpc)
     payer = Keypair.load(args.keypair)
     buffers = find_buffers(rpc, payer.pubkey)
+    listing_error = None
+    if args.program:
+        # after the others: a node refusing to scan the program must not keep them open
+        try:
+            buffers += find_anchor_idl_buffers(rpc, payer.pubkey, args.program)
+        except Failure as e:
+            listing_error = e
     if not buffers:
         log(f"no buffers with authority {payer.pubkey}")
     failed = []
     for b in buffers:
-        ix = (ix_bpf_close_buffer(b["pubkey"], args.refund_to, payer.pubkey) if b["kind"] == "bpf"
-              else ix_pm_close(b["pubkey"], payer.pubkey, args.refund_to))
+        if b["kind"] == "bpf":
+            ix = ix_bpf_close_buffer(b["pubkey"], args.refund_to, payer.pubkey)
+        elif b["kind"] == "anchor-idl":
+            ix = ix_anchor_idl_close_buffer(args.program, b["pubkey"], payer.pubkey, args.refund_to)
+        else:
+            ix = ix_pm_close(b["pubkey"], payer.pubkey, args.refund_to)
         try:
             send_and_confirm(rpc, payer, [ix], (), args.compute_unit_price,
                              f"close {b['kind']} buffer {b['pubkey']} ({sol(b['lamports'])} SOL)")
@@ -1407,6 +1790,9 @@ def cmd_close_buffers(args):
     if failed:
         raise Failure(f"{len(failed)} buffer(s) still open: {', '.join(b['pubkey'] for b in failed)}; "
                       "run Program buffer close")
+    if listing_error:
+        raise Failure(f"cannot list the Anchor IDL buffers of {args.program}: {listing_error}; "
+                      "run Program buffer close with program-id")
 
 
 def cmd_sweep(args):
@@ -1511,24 +1897,82 @@ def manifest(governance: str, name: str, description: str, transactions: list[li
     return "\n".join(lines) + "\n"
 
 
+def anchor_idl_transactions(plan: dict, idl_buffer: str, refund_to: str) -> tuple[list[list[Ix]], list[list[Ix]]]:
+    """The IDL authority's proposal for the Anchor IDL account, and its abort.
+
+    IdlResize grows only an IDL account whose data_len is 0 (IdlAccountNotEmpty), by at most
+    ANCHOR_IDL_RESIZE_LIMIT bytes per call: the first transaction sets the empty buffer on the account, each one
+    grows it by a step, the last step's also sets the IDL buffer on it, and a final one closes both buffers (in
+    a transaction of its own, so that none nears the size limit once the governance inserts it). With one step
+    the account never reads empty between transactions; with more, it does until the last step executes."""
+    program, idl = plan["program"], plan["idl"]
+    authority = idl["authority"]
+    close = [ix_anchor_idl_close_buffer(program, idl_buffer, authority, refund_to)]
+    resize = idl.get("resize")
+    if not resize:
+        return [[ix_anchor_idl_set_buffer(program, idl_buffer, authority), *close]], [close]
+    empty = anchor_idl_empty_buffer(idl_buffer, program)
+    close.append(ix_anchor_idl_close_buffer(program, empty, authority, refund_to))
+    groups = [[ix_anchor_idl_resize(program, authority, n)] for n in resize["steps"]]
+    set_empty = ix_anchor_idl_set_buffer(program, empty, authority)
+    groups[0].insert(0, replace(set_empty, label=f"{set_empty.label}, the empty one: data_len 0, so IdlResize grows it"))
+    groups[-1].append(ix_anchor_idl_set_buffer(program, idl_buffer, authority))
+    return [*groups, close], [close]
+
+
+def multisig_entry(name: str, ix: Ix) -> dict:
+    return {"name": name, "label": ix.label, "program_id": ix.program,
+            "accounts": [{"pubkey": m.pubkey, "is_signer": m.signer, "is_writable": m.writable} for m in ix.accounts],
+            "data": base64.b64encode(ix.data).decode()}
+
+
+def multisig_entry_ix(entry: dict) -> Ix:
+    return Ix(entry["program_id"], tuple(Meta(a["pubkey"], a["is_signer"], a["is_writable"]) for a in entry["accounts"]),
+              base64.b64decode(entry["data"]), entry.get("label", ""))
+
+
+def multisig_artifact(plan: dict, onchain: dict, program_buffer: str, refund_to: str, executor: str,
+                      verified_build: Ix | None) -> dict:
+    """multisig.json: one instruction per multisig transaction, in execution order, as the repository's multisig
+    tool proposes them. The executor E is a signer of the Upgrade, which the loader ignores: the multisig program
+    passes the stored signer flags on, so the upgrade executes only in a transaction E signs."""
+    ms = onchain["multisig"]
+    program, authority = onchain["program"], onchain["signer"]
+    if not is_pubkey(executor) or executor in (authority, ms["multisig"]):
+        raise Failure(f"executor {executor!r} must be a public key other than the multisig and its signer")
+    transactions = []
+    extend = plan.get("extend")
+    if extend and extend["mode"] == "proposal":
+        transactions += [multisig_entry(f"extend-{i}", ix_bpf_extend_checked(program, authority, n))
+                         for i, n in enumerate(extend["steps"], 1)]
+    upgrade = ix_bpf_upgrade(program, program_buffer, refund_to, authority)
+    transactions.append(multisig_entry("upgrade", Ix(upgrade.program, (*upgrade.accounts, signer(executor)),
+                                                     upgrade.data, f"{upgrade.label}; executor {executor} co-signs")))
+    if verified_build:
+        transactions.append(multisig_entry("verified-build", verified_build))
+    return {"multisig": ms["multisig"], "multisig_program": ms["program"], "signer": authority,
+            "threshold": ms["threshold"], "owner_set_seqno": ms["owner_set_seqno"], "executor": executor,
+            "transactions": transactions,
+            "abort": [multisig_entry("close-buffer", ix_bpf_close_buffer(program_buffer, refund_to, authority))]}
+
+
+def payloads_of(groups: list[list[Ix]]) -> list[list[dict]]:
+    return [[{"label": ix.label, "base64": encode_instruction_data(ix)} for ix in g] for g in groups]
+
+
 def cmd_proposal(args):
     plan = read_json(args.plan)
     onchain = read_json(args.onchain)
     settings = read_json(args.settings)
     if not is_pubkey(args.refund_to):
         raise Failure(f"refund-to {args.refund_to!r} is not a public key")
-    record = None
-    if args.verified_build:
-        vb = onchain.get("verified_build") or {}
-        if not vb.get("uploader_is_system"):
-            raise Failure(f"--verified-build: the upgrade authority {onchain['signer']} cannot pay the record's rent; "
-                          "only a native treasury (a system account) can")
-        record = ix_otter_verify(onchain["program"], onchain["signer"], vb.get("exists", False),
-                                 settings["solana-verify-version"], f"https://github.com/{args.repository}",
-                                 settings["commit"], pinned_build_argv(settings)[2:], onchain["last_deploy_slot"])
+    multisig = onchain.get("multisig")
+    record = verified_build_ix(onchain, settings, args.repository) if args.verified_build else None
     close_idl = None
     if settings.get("close-anchor-idl") == "true":
         anchor = onchain.get("anchor_idl") or {}
+        if multisig:
+            raise Failure("close-anchor-idl is not supported with a multisig upgrade authority")
         if not anchor.get("exists"):
             log(f"close-anchor-idl: {onchain['program']} has no Anchor IDL account; nothing to close")
         elif anchor.get("authority") != onchain["signer"]:
@@ -1536,24 +1980,46 @@ def cmd_proposal(args):
                           f"{anchor.get('authority')}, not the upgrade authority {onchain['signer']}")
         else:
             close_idl = ix_anchor_idl_close(onchain["program"], onchain["signer"], onchain["signer"])
-    upgrade, abort = proposal_transactions(plan, onchain, args.program_buffer, args.idl_buffer, args.refund_to,
-                                           record, close_idl)
+    idl = plan.get("idl") or {}
+    anchor_idl = idl.get("account") == "anchor" and idl.get("mode") != "unchanged" and args.idl_buffer
     out = Path(args.out_dir)
     out.mkdir(parents=True, exist_ok=True)
-    governance = onchain.get("governance", {}).get("governance", args.governance or onchain["signer"])
     short = settings["commit"][:7]
-    name = f"Upgrade {settings['library-name']} to {args.repository}@{short}"
-    description = (f"{args.repository} commit {settings['commit']}, executable hash {plan['built_hash']}, "
-                   f"buffer {args.program_buffer}. Verification: {args.run_url}")
-    (out / "proposal.yaml").write_text(manifest(governance, name, description, upgrade))
-    (out / "abort.yaml").write_text(manifest(governance, f"Close the {settings['library-name']} buffers of {short}",
-                                             f"Returns the rent of the buffers proposed by {args.run_url}", abort))
-    payloads = {
-        "upgrade": [[{"label": ix.label, "base64": encode_instruction_data(ix)} for ix in g] for g in upgrade],
-        "abort": [[{"label": ix.label, "base64": encode_instruction_data(ix)} for ix in g] for g in abort],
-    }
-    write_json(str(out / "payloads.json"), payloads)
-    log(f"wrote {out}/proposal.yaml, abort.yaml, payloads.json")
+    written = []
+    if multisig:
+        if not args.executor:
+            raise Failure("--executor is required with a multisig upgrade authority")
+        write_json(str(out / "multisig.json"), multisig_artifact(plan, onchain, args.program_buffer, args.refund_to,
+                                                                 args.executor, record))
+        written.append("multisig.json")
+    else:
+        # the Anchor IDL goes to its own proposal, below
+        upgrade, abort = proposal_transactions(plan, onchain, args.program_buffer,
+                                               None if idl.get("account") == "anchor" else args.idl_buffer,
+                                               args.refund_to, record, close_idl)
+        governance = onchain.get("governance", {}).get("governance", args.governance or onchain["signer"])
+        name = f"Upgrade {settings['library-name']} to {args.repository}@{short}"
+        description = (f"{args.repository} commit {settings['commit']}, executable hash {plan['built_hash']}, "
+                       f"buffer {args.program_buffer}. Verification: {args.run_url}")
+        (out / "proposal.yaml").write_text(manifest(governance, name, description, upgrade))
+        (out / "abort.yaml").write_text(manifest(governance, f"Close the {settings['library-name']} buffers of {short}",
+                                                 f"Returns the rent of the buffers proposed by {args.run_url}", abort))
+        write_json(str(out / "payloads.json"), {"upgrade": payloads_of(upgrade), "abort": payloads_of(abort)})
+        written += ["proposal.yaml", "abort.yaml", "payloads.json"]
+    if anchor_idl:
+        groups, abort = anchor_idl_transactions(plan, args.idl_buffer, args.refund_to)
+        governance = onchain.get("idl_governance", {}).get("governance", idl["authority"])
+        name = f"Update the {settings['library-name']} IDL to {args.repository}@{short}"
+        description = (f"Execute after the upgrade. {args.repository} commit {settings['commit']}, IDL buffer "
+                       f"{args.idl_buffer}, canonical JSON sha256 {idl['canonical_json_sha256']}. "
+                       f"Verification: {args.run_url}")
+        (out / "idl-proposal.yaml").write_text(manifest(governance, name, description, groups))
+        (out / "idl-abort.yaml").write_text(manifest(governance, f"Close the {settings['library-name']} IDL buffers "
+                                                     f"of {short}", f"Returns the rent of the IDL buffers proposed by "
+                                                     f"{args.run_url}", abort))
+        write_json(str(out / "idl-payloads.json"), {"idl": payloads_of(groups), "abort": payloads_of(abort)})
+        written += ["idl-proposal.yaml", "idl-abort.yaml", "idl-payloads.json"]
+    log(f"wrote {out}/{', '.join(written)}")
 
 
 
@@ -1631,7 +2097,14 @@ def verification_section(settings: dict, plan: dict, args, program_buffer: str |
             "python3 -c 'import hashlib,json; print(hashlib.sha256(json.dumps(json.load(open(\"idl.json\")),"
             "sort_keys=True,separators=(\",\",\":\")).encode()).hexdigest())'",
         ]
-        if idl_buffer:
+        if idl_buffer and idl.get("account") == "anchor":
+            lines += [
+                f"solana account -u {rpc} {idl_buffer} --output-file idl-buffer.bin",
+                "python3 -c 'import hashlib,json,zlib; b=open(\"idl-buffer.bin\",\"rb\").read(); "
+                "d=json.loads(zlib.decompress(b[44:44+int.from_bytes(b[40:44],\"little\")])); "
+                "print(hashlib.sha256(json.dumps(d,sort_keys=True,separators=(\",\",\":\")).encode()).hexdigest())'",
+            ]
+        elif idl_buffer:
             lines += [
                 f"solana account -u {rpc} {idl_buffer} --output-file idl-buffer.bin",
                 "python3 -c 'import hashlib,json,zlib; d=json.loads(zlib.decompress(open(\"idl-buffer.bin\",\"rb\")"
@@ -1642,18 +2115,26 @@ def verification_section(settings: dict, plan: dict, args, program_buffer: str |
     return lines
 
 
+def pinned_script_line() -> str:
+    """Downloads this script from the commit the caller pins, as the workflow runs it."""
+    sha = next((part for part in Path(__file__).resolve().parts if re.fullmatch(r"[0-9a-f]{40}", part)), None)
+    return (f"curl -sSfLO https://raw.githubusercontent.com/marinade-finance/.github/{sha or 'main'}/actions/"
+            "program-buffer/program_buffer.py" + ("" if sha else "   # UNPINNED: the caller does not pin a commit"))
+
+
 def proposal_section(payloads: dict, gov: dict, refund_to: str, review: bool, program: str = "",
-                     uploader: str = "") -> list[str]:
+                     uploader: str = "", title: str = "Proposal", manifest_name: str = "proposal.yaml",
+                     abort_name: str = "abort.yaml", key: str = "upgrade", note: str = "") -> list[str]:
     artifact = "program-buffer-review" if review else "program-buffer-proposal"
     lines = [
-        "## Proposal" + (" (create it only after the handoff)" if review else ""),
+        f"## {title}" + (" (create it only after the handoff)" if review else ""),
         "",
-        f"Governance `{gov.get('governance', '')}` (council). Manifests: `{artifact}` artifact. "
+        note + f"Governance `{gov.get('governance', '')}` (council). Manifests: `{artifact}` artifact. "
         "[spl-governance-cli](https://github.com/marinade-finance/spl-governance-cli) 2.x "
         "(`develop`; `pnpm install && pnpm build`):",
         "",
         "```bash",
-        "pnpm cli -u https://api.mainnet-beta.solana.com -k usb://ledger proposal create-batch proposal.yaml",
+        f"pnpm cli -u https://api.mainnet-beta.solana.com -k usb://ledger proposal create-batch {manifest_name}",
         "pnpm cli -u https://api.mainnet-beta.solana.com proposal show <PROPOSAL>",
         "pnpm cli -u https://api.mainnet-beta.solana.com -k usb://ledger proposal sign-off <PROPOSAL>",
         "```",
@@ -1663,7 +2144,7 @@ def proposal_section(payloads: dict, gov: dict, refund_to: str, review: bool, pr
         "add multi-instruction ones with the CLI.",
         "",
     ]
-    for i, group in enumerate(payloads["upgrade"], 1):
+    for i, group in enumerate(payloads[key], 1):
         lines.append(f"Transaction {i}:")
         lines.append("")
         for entry in group:
@@ -1671,15 +2152,14 @@ def proposal_section(payloads: dict, gov: dict, refund_to: str, review: bool, pr
     lines += [
         "### If the vote fails",
         "",
-        "`abort.yaml` (same artifact) closes the buffers; rent to `" + refund_to + "`:",
+        f"`{abort_name}` (same artifact) closes the buffers; rent to `" + refund_to + "`:",
         "",
     ]
     for group in payloads["abort"]:
         for entry in group:
             lines += [f"- {entry['label']}", "", f"  ```text\n  {entry['base64']}\n  ```", ""]
     realm = gov.get("realm", "")
-    txs = " ".join(f"--tx '{','.join(e['base64'] for e in group)}'" for group in payloads["upgrade"])
-    sha = next((part for part in Path(__file__).resolve().parts if re.fullmatch(r"[0-9a-f]{40}", part)), None)
+    txs = " ".join(f"--tx '{','.join(e['base64'] for e in group)}'" for group in payloads[key])
     lines += [
         "### Voters (Realms)",
         "",
@@ -1687,16 +2167,15 @@ def proposal_section(payloads: dict, gov: dict, refund_to: str, review: bool, pr
         "the URL. Check it is exactly this run's before voting:",
         "",
         "```bash",
-        f"curl -sSfLO https://raw.githubusercontent.com/marinade-finance/.github/{sha or 'main'}/actions/"
-        "program-buffer/program_buffer.py" + ("" if sha else "   # UNPINNED: the caller does not pin a commit"),
+        pinned_script_line(),
         f"python3 -I program_buffer.py check-proposal --proposal <PROPOSAL> --governance {gov.get('governance', '')} "
         + txs,
         "```",
         "",
-        f"After the vote: *Execute* transactions 1 to {len(payloads['upgrade'])} in order.",
+        f"After the vote: *Execute* transactions 1 to {len(payloads[key])} in order.",
         "",
     ]
-    if any(e["label"].startswith("otter-verify") for g in payloads["upgrade"] for e in g):
+    if any(e["label"].startswith("otter-verify") for g in payloads[key] for e in g):
         lines += [
             "Then queue the explorer's verification of the record (anyone can):",
             "",
@@ -1706,6 +2185,79 @@ def proposal_section(payloads: dict, gov: dict, refund_to: str, review: bool, pr
             "",
         ]
     return lines
+
+
+def multisig_entry_lines(title: str, entry: dict, roles: dict) -> list[str]:
+    lines = [f"{title}: {entry['label']}", "", f"Program `{entry['program_id']}`, data (base64):", "",
+             f"```text\n{entry['data']}\n```", "", "| # | Account | Signer | Writable |", "| --- | --- | --- | --- |"]
+    for i, a in enumerate(entry["accounts"]):
+        role = f" ({roles[a['pubkey']]})" if a["pubkey"] in roles else ""
+        lines.append(f"| {i} | `{a['pubkey']}`{role} | {'yes' if a['is_signer'] else ''} | "
+                     f"{'yes' if a['is_writable'] else ''} |")
+    return lines + [""]
+
+
+def multisig_section(artifact: dict, refund_to: str, review: bool, program: str) -> list[str]:
+    name = "program-buffer-review" if review else "program-buffer-proposal"
+    ms, executor, signer_key = artifact["multisig"], artifact["executor"], artifact["signer"]
+    roles = {signer_key: "multisig signer", executor: "**executor**"}
+    lines = [
+        "## Multisig transactions" + (" (propose them only after the handoff)" if review else ""),
+        "",
+        f"Multisig `{ms}` (program `{artifact['multisig_program']}`, threshold {artifact['threshold']}, "
+        f"ownerSetSeqno {artifact['owner_set_seqno']}), signer `{signer_key}`: `multisig.json` of the `{name}` "
+        "artifact, one instruction per multisig transaction.",
+        "",
+        "A multisig owner proposes each entry of multisig.json in order with the repository's multisig tool, "
+        "using a Ledger. The owners check and approve each one (below), then execute them in the same order.",
+        "",
+        f"The executor `{executor}` co-signs the upgrade: it is a signer of the `upgrade` instruction, which the "
+        "loader ignores, and the multisig program passes the stored signer flags on, so the upgrade executes only "
+        "in a transaction the executor signs.",
+        "",
+    ]
+    for i, entry in enumerate(artifact["transactions"], 1):
+        lines += multisig_entry_lines(f"Transaction {i}, `{entry['name']}`", entry, roles)
+    lines += ["### If the upgrade is abandoned", "", f"Propose the `abort` entries instead; they close the program "
+              f"buffer, rent to `{refund_to}`:", ""]
+    for entry in artifact["abort"]:
+        lines += multisig_entry_lines(f"`{entry['name']}`", entry, roles)
+    lines += [
+        "### Approvers",
+        "",
+        "Before approving, check that the multisig transaction is exactly this run's entry; the check also lists "
+        "the approvals so far:",
+        "",
+        "```bash",
+        pinned_script_line(),
+    ]
+    for entry in artifact["transactions"] + artifact["abort"]:
+        lines.append(f"python3 -I program_buffer.py check-multisig --transaction <{entry['name'].upper()} TRANSACTION> "
+                     f"--multisig {ms} --instruction {encode_instruction_data(multisig_entry_ix(entry))}")
+    lines += ["```", ""]
+    if any(e["name"] == "verified-build" for e in artifact["transactions"]):
+        lines += [
+            "After `verified-build` executes, queue the explorer's verification of the record (anyone can):",
+            "",
+            "```bash",
+            f"solana-verify remote submit-job --program-id {program} --uploader {signer_key}",
+            "```",
+            "",
+        ]
+    return lines
+
+
+def anchor_idl_lines(idl: dict) -> list[str]:
+    text = (f"IDL: {idl['mode']} of the Anchor IDL account `{idl['address']}` ({idl['bytes']} bytes, "
+            f"{idl['packed_bytes']} packed), authority `{idl['authority']}`.")
+    resize = idl.get("resize")
+    if resize:
+        extra = resize["account_rent"] + resize["authority_rent"]
+        text += (f" The account grows from {resize['from']} to {resize['to']} bytes in {len(resize['steps'])} IdlResize "
+                 f"transaction(s) of the IDL proposal" + (f"; {sol(extra)} SOL of rent stays with it." if extra else "."))
+        if len(resize["steps"]) > 1:
+            text += " The account reads empty from the first of them until the last one sets the new IDL."
+    return [text, ""]
 
 
 def cmd_report(args):
@@ -1743,8 +2295,14 @@ def cmd_report(args):
             lines.append(f"| {key} | `{settings[key]}` | {settings.get('source', {}).get(key, '')} |")
         if settings.get(f"{key}-digest"):
             lines.append(f"| {key} digest | `{settings[f'{key}-digest']}` | pulled |")
-    lines += ["", f"Upgrade authority `{authority}`"
-              + (f" (treasury of governance `{gov['governance']}`)" if gov else "") + ".", ""]
+    multisig = onchain.get("multisig")
+    if multisig:
+        lines += ["", f"Upgrade authority `{authority}`, the signer of multisig `{multisig['multisig']}` "
+                  f"({multisig['threshold']} of {len(multisig['owners'])} owners)"
+                  + (f"; executor `{args.executor}` co-signs the upgrade" if args.executor else "") + ".", ""]
+    else:
+        lines += ["", f"Upgrade authority `{authority}`"
+                  + (f" (treasury of governance `{gov['governance']}`)" if gov else "") + ".", ""]
     extend = plan.get("extend")
     if extend:
         grows = (f"Program data: {plan['capacity']} bytes, build {plan['so_bytes']}; grows by {extend['bytes']}"
@@ -1754,7 +2312,9 @@ def cmd_report(args):
         else:
             lines += [grows + f" The proposal extends it in {len(extend['steps'])} ExtendProgramChecked "
                       "transactions before the upgrade.", ""]
-    if plan.get("idl"):
+    if plan.get("idl") and plan["idl"].get("account") == "anchor":
+        lines += anchor_idl_lines(plan["idl"])
+    elif plan.get("idl"):
         idl = plan["idl"]
         lines += [f"IDL: {idl['mode']} `{idl['metadata']}` ({idl['bytes']} bytes).", ""]
     anchor = onchain.get("anchor_idl") or {}
@@ -1798,17 +2358,27 @@ def cmd_report(args):
             "",
             "- **Proceed**: approve `handoff`: "
             + ("extends the program data (irreversible), " if extend else "")
-            + f"buffers to `{authority}`.",
+            + (f"program buffer to `{authority}`, IDL buffers to `{plan['idl']['authority']}`."
+               if (plan.get("idl") or {}).get("account") == "anchor" and idl_buffer else f"buffers to `{authority}`."),
             f"- **Stop**: reject `handoff`, approve `refund`: all but fees back to `{args.refund_to}`.",
             "",
             "Run gone? *Program buffer close* refunds the same.",
             "",
         ]
-        lines += proposal_section(read_json(str(Path(args.out_dir) / "payloads.json")), gov, args.refund_to,
-                                  review=True, program=plan["program"], uploader=authority)
-    if args.stage == "proposal":
-        lines += proposal_section(read_json(str(Path(args.out_dir) / "payloads.json")), gov, args.refund_to,
-                                  review=False, program=plan["program"], uploader=authority)
+    if args.stage in ("review", "proposal"):
+        out_dir, review = Path(args.out_dir), args.stage == "review"
+        if multisig:
+            lines += multisig_section(read_json(str(out_dir / "multisig.json")), args.refund_to, review, plan["program"])
+        else:
+            lines += proposal_section(read_json(str(out_dir / "payloads.json")), gov, args.refund_to,
+                                      review=review, program=plan["program"], uploader=authority)
+        if (out_dir / "idl-payloads.json").is_file():
+            idl_gov = onchain.get("idl_governance") or {"governance": plan["idl"]["authority"]}
+            lines += proposal_section(read_json(str(out_dir / "idl-payloads.json")), idl_gov, args.refund_to,
+                                      review=review, title="IDL proposal", manifest_name="idl-proposal.yaml",
+                                      abort_name="idl-abort.yaml", key="idl",
+                                      note="Execute it after the upgrade: it writes the new IDL to the Anchor IDL "
+                                           "account. ")
     if action and action[0].startswith("## "):
         action += ["## Build", ""]
     lines[top:top] = action
@@ -1886,6 +2456,52 @@ def cmd_check_proposal(args):
     print("OK: the proposal is exactly this run's")
 
 
+def account_flags(metas: tuple[Meta, ...]) -> str:
+    return json.dumps([[m.pubkey, "s" if m.signer else "-", "w" if m.writable else "-"] for m in metas])
+
+
+def cmd_check_multisig(args):
+    """Compares a multisig transaction account with the entry of this run it is meant to be."""
+    if args.multisig_json:
+        artifact = read_json(args.multisig_json)
+        entries = {e["name"]: e for e in artifact["transactions"] + artifact["abort"]}
+        if args.name not in entries:
+            raise Failure(f"{args.multisig_json} has no entry {args.name!r}, only {sorted(entries)}")
+        multisig, expected = artifact["multisig"], multisig_entry_ix(entries[args.name])
+    elif args.multisig and args.instruction:
+        multisig, expected = args.multisig, decode_instruction_data(base64.b64decode(args.instruction))[0]
+    else:
+        raise Failure("give --multisig-json and --name, or --multisig and --instruction")
+    rpc = Rpc(args.rpc)
+    ms = read_multisig(rpc, multisig)
+    tx = read_multisig_transaction(rpc, args.transaction)
+    print(f"transaction {args.transaction} of multisig {tx['multisig']}")
+    problems = []
+    if tx["owner"] != ms["program"]:
+        problems.append(f"the account is owned by {tx['owner']}, not the multisig program {ms['program']}")
+    if tx["multisig"] != multisig:
+        problems.append(f"it belongs to multisig {tx['multisig']}, expected {multisig}")
+    got = tx["ix"]
+    if got.program != expected.program:
+        problems.append(f"program {got.program}, expected {expected.program}")
+    if got.accounts != expected.accounts:
+        problems.append(f"accounts {account_flags(got.accounts)}, expected {account_flags(expected.accounts)}")
+    if got.data != expected.data:
+        problems.append(f"data {got.data.hex()}, expected {expected.data.hex()}")
+    if tx["did_execute"]:
+        problems.append("it has executed already")
+    if tx["owner_set_seqno"] != ms["owner_set_seqno"]:
+        problems.append(f"ownerSetSeqno {tx['owner_set_seqno']}, the multisig's is {ms['owner_set_seqno']}: "
+                        "the owners changed since it was proposed, it can never execute")
+    approved = [owner for owner, did in zip(ms["owners"], tx["signers"], strict=False) if did]
+    print(f"approvals: {len(approved)} of threshold {ms['threshold']}" + "".join(f"\n  {o}" for o in approved))
+    for problem in problems:
+        print(f"MISMATCH: {problem}")
+    if problems:
+        raise Failure("the multisig transaction differs from this run's")
+    print("OK: the multisig transaction is exactly this run's")
+
+
 def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     sub = p.add_subparsers(dest="command", required=True)
@@ -1932,7 +2548,12 @@ def main(argv=None):
     c = command("onchain", cmd_onchain, rpc=True)
     c.add_argument("--program", required=True)
     c.add_argument("--governance", default="")
+    c.add_argument("--multisig", default="", help="instead of --governance: a Serum multisig whose signer upgrades")
     c.add_argument("--upgrade-authority", default="", help="instead of --governance, for a local validator")
+    c.add_argument("--idl-account", choices=("", "program-metadata", "anchor"), default="")
+    c.add_argument("--idl-governance", default="", help="its native treasury is the Anchor IDL authority; "
+                                                        "default --governance")
+    c.add_argument("--idl-authority", default="", help="instead of --idl-governance, for a local validator")
     c.add_argument("--out", required=True)
 
     c = command("plan", cmd_plan, rpc=True)
@@ -1942,6 +2563,9 @@ def main(argv=None):
     c.add_argument("--proposer", default="")
     c.add_argument("--refund-to", default="")
     c.add_argument("--compute-unit-price", type=int, default=0)
+    c.add_argument("--verified-build", action="store_true", help="with a multisig: fund the record's rent")
+    c.add_argument("--settings", default="")
+    c.add_argument("--repository", default="")
     c.add_argument("--out", required=True)
 
     c = command("check-funds", cmd_check_funds, rpc=True)
@@ -1955,6 +2579,7 @@ def main(argv=None):
 
     c = command("write-idl-buffer", cmd_write_idl_buffer, rpc=True, keypair=True)
     c.add_argument("--idl", required=True)
+    c.add_argument("--plan", default="", help="writes the Anchor IDL buffer(s) when its IDL account is anchor")
     c.add_argument("--buffer-keypair", required=True)
     c.add_argument("--compute-unit-price", type=int, default=0)
     c.add_argument("--out", required=True)
@@ -1970,6 +2595,9 @@ def main(argv=None):
     c.add_argument("--idl-buffer", default="")
     c.add_argument("--idl", default="")
     c.add_argument("--compute-unit-price", type=int, default=0)
+    c.add_argument("--verified-build", action="store_true", help="with a multisig: fund the record's rent")
+    c.add_argument("--settings", default="")
+    c.add_argument("--repository", default="")
 
     c = command("load-key", cmd_load_key)
     c.add_argument("--proposer", required=True)
@@ -1977,6 +2605,7 @@ def main(argv=None):
 
     c = command("close-buffers", cmd_close_buffers, rpc=True, keypair=True)
     c.add_argument("--refund-to", required=True)
+    c.add_argument("--program", default="", help="also close its Anchor IDL buffers")
     c.add_argument("--compute-unit-price", type=int, default=0)
 
     c = command("sweep", cmd_sweep, rpc=True, keypair=True)
@@ -1995,6 +2624,7 @@ def main(argv=None):
     c.add_argument("--out-dir", required=True)
     c.add_argument("--verified-build", action="store_true",
                    help="add the explorer's verified-build record, signed by the upgrade authority")
+    c.add_argument("--executor", default="", help="with a multisig: the key that co-signs the upgrade")
 
     c = command("report", cmd_report)
     c.add_argument("--stage", choices=("build", "review", "proposal"), required=True)
@@ -2007,6 +2637,7 @@ def main(argv=None):
     c.add_argument("--idl-buffer", default="")
     c.add_argument("--refund-to", default="")
     c.add_argument("--repository", required=True)
+    c.add_argument("--executor", default="")
     c.add_argument("--out-dir", default="")
     c.add_argument("--out", default="")
 
@@ -2019,13 +2650,21 @@ def main(argv=None):
                         "GovER5Lthms3bLBqWub97yVrMmEogzX7xNjdXpPPCVZw")
     c.add_argument("--tx", action="append", default=[], help="one transaction: its base64s, comma-separated")
 
+    c = command("check-multisig", cmd_check_multisig)
+    c.add_argument("--rpc", default="https://api.mainnet-beta.solana.com")
+    c.add_argument("--transaction", required=True, help="the multisig transaction account")
+    c.add_argument("--multisig-json", default="", help="this run's multisig.json, with --name")
+    c.add_argument("--name", default="", help="the entry, e.g. upgrade")
+    c.add_argument("--multisig", default="", help="instead of --multisig-json: the multisig, with --instruction")
+    c.add_argument("--instruction", default="", help="the expected instruction, InstructionData base64")
+
     c = command("decode", cmd_decode)
     c.add_argument("--rpc", default="https://api.mainnet-beta.solana.com")
     c.add_argument("--account", default="", help="a ProposalTransaction account to decode")
     c.add_argument("base64", nargs="*")
 
     args = p.parse_args(argv)
-    for key in ("refund_to",):
+    for key in ("refund_to", "executor"):
         value = getattr(args, key, "")
         if value and not is_pubkey(value):
             p.error(f"--{key.replace('_', '-')} {value!r} is not a public key")
