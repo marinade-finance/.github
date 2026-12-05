@@ -538,7 +538,9 @@ def multisig_scenarios(args, work: Path, rpc: pb.Rpc, keys: dict[str, pb.Keypair
     assert vb and vb["owner"] == pb.OTTER_VERIFY and rpc.balance(multisig.signer) == 0, "the signer paid the record"
     print(f"[{label}] n2: IDL resized {resize['from']} -> {resize['to']}, verified-build record {pb.sol(record)} SOL")
 
-    # n3: a large IDL grows in two steps, the account reading empty between them; the upgrade is abandoned
+    # n3: a large IDL grows in two steps, the account reading empty between them. The IDL proposal runs on the
+    # deployed program, before any upgrade, and the upgrade is then aborted: the post-upgrade IDL proposal is
+    # n2's and n4's, the post-upgrade idl-abort n5's
     large = work / "idl-m-large.json"
     big_idl(large, 500, "m")
     result = n.propose(new_so, str(large), "n3", multisig, executor.pubkey)
@@ -576,6 +578,10 @@ def multisig_scenarios(args, work: Path, rpc: pb.Rpc, keys: dict[str, pb.Keypair
     # upgraded build, closes both IDL buffers (the IDL outgrows the account) and leaves the IDL account's data
     abandoned = work / "idl-m-abandoned.json"
     big_idl(abandoned, 600, "x")
+    # the IDL authority holds far more than any payer the plan's rehearsal funds: it starts the local validator
+    # with its own balance, scaled, rather than receiving it from a payer
+    airdrop(rpc, governance.treasury, 500)
+    assert rpc.balance(governance.treasury) > 100 * pb.LAMPORTS_PER_SOL
     result = n.propose(old_so, str(abandoned), "n5", multisig, executor.pubkey)
     resize = result["plan"]["idl"]["resize"]
     assert resize and len(resize["steps"]) == 1, resize
@@ -592,7 +598,8 @@ def multisig_scenarios(args, work: Path, rpc: pb.Rpc, keys: dict[str, pb.Keypair
     assert (after["data"], after["lamports"]) == (before["data"], before["lamports"]), "the IDL account is unchanged"
     assert json.loads(zlib.decompress(pb.parse_anchor_idl(after, "IDL")["data"])) == json.loads(small.read_bytes())
     assert rpc.balance(refund) - refund_before == held, "the IDL buffers' rent to refund-to"
-    print(f"[{label}] n5: upgraded, then idl-abort executed against the upgraded build: {pb.sol(held)} SOL returned")
+    print(f"[{label}] n5: upgraded, then idl-abort executed against the upgraded build: {pb.sol(held)} SOL returned; "
+          f"the plan rehearsed it with an IDL authority of {pb.sol(rpc.balance(governance.treasury))} SOL")
 
     def refused(what: str, expected: str, *argv: str):
         result = subprocess.run([sys.executable, "-I", TOOL, *argv], text=True, capture_output=True, check=False)
