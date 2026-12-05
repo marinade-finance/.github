@@ -44,6 +44,7 @@ ANCHOR_IDL_DISCRIMINATOR = hashlib.sha256(b"internal:IdlAccount").digest()[:8]
 ANCHOR_IDL_HEADER = 44  # discriminator, authority, u32 data_len, then the zlib JSON
 ANCHOR_IDL_RESIZE_LIMIT = 10_000  # IdlResize grows the account by at most this much per call
 ANCHOR_IDL_WRITE_CHUNK = 900
+ANCHOR_IDL_SEND_ATTEMPTS = 5  # sends of one Anchor IDL buffer transaction (each with a fresh blockhash)
 # the empty IDL buffer, created with this seed from the IDL buffer's address so that it needs no keypair
 ANCHOR_IDL_EMPTY_SEED = "empty"
 # Serum multisig (coral-xyz/multisig) accounts
@@ -92,6 +93,11 @@ LAMPORTS_PER_SOL = 1_000_000_000
 
 class Failure(Exception):
     """An error the workflow reports as an annotation and fails on."""
+
+
+class ExpiredUnconfirmed(Failure):
+    """A transaction whose blockhash expired while no status showed it. A node that lags can still hide one
+    that landed, so only the account state, read at a slot past the expiry, tells whether to send it again."""
 
 
 
@@ -198,8 +204,8 @@ def sol(lamports: int) -> str:
 
 # Methods whose config takes minContextSlot: after a confirmed transaction, a load-balanced RPC must not
 # answer from a node that has not reached its slot (-32016 is retried below).
-MIN_CONTEXT_SLOT_METHODS = {"getAccountInfo", "getBalance", "getLatestBlockhash", "getProgramAccounts",
-                            "getMultipleAccounts", "sendTransaction", "simulateTransaction"}
+MIN_CONTEXT_SLOT_METHODS = {"getAccountInfo", "getBalance", "getEpochInfo", "getLatestBlockhash",
+                            "getProgramAccounts", "getMultipleAccounts", "sendTransaction", "simulateTransaction"}
 
 
 class Rpc:
@@ -658,10 +664,13 @@ class Keypair:
 
 
 def send_and_confirm(rpc: Rpc, payer: Keypair, ixs: list[Ix], extra_signers: tuple[Keypair, ...] = (),
-                     cu_price: int = 0, label: str = "", attempts: int = 5, compute_budget: bool = True) -> str:
+                     cu_price: int = 0, label: str = "", attempts: int = 5, compute_budget: bool = True,
+                     resend: bool = True) -> str:
     """Sends a transaction until it is confirmed; safe to retry because every caller's
     instructions either are idempotent or fail harmlessly when already applied.
-    Without `compute_budget` the fee is exactly one signature per signer."""
+    Without `compute_budget` the fee is exactly one signature per signer. Without `resend`, for instructions
+    that apply twice if sent twice, an expired transaction raises ExpiredUnconfirmed instead, after which the
+    RPC reads at least the slot where the expiry was seen."""
     budget = [ix_compute_unit_limit(COMPUTE_UNIT_LIMIT)] if compute_budget else []
     if cu_price and compute_budget:
         budget.append(ix_compute_unit_price(cu_price))
@@ -717,13 +726,22 @@ def send_and_confirm(rpc: Rpc, payer: Keypair, ixs: list[Ix], extra_signers: tup
                     return sig
             if failed:
                 raise Failure(f"{label}: transaction {failed[0]} failed: {failed[1]}")
-            height = rpc.call("getBlockHeight", [{"commitment": "confirmed"}])
+            if resend:
+                height = rpc.call("getBlockHeight", [{"commitment": "confirmed"}])
+            else:
+                # the slot of the same reading: any block that can hold the transaction is at or before it
+                info = rpc.call("getEpochInfo", [{"commitment": "confirmed"}])
+                height, seen_slot = info["blockHeight"], info["absoluteSlot"]
             if height > deadline_height:
                 # the statuses above were read before this height: a transaction that landed in between shows
                 # only now, and sending another would apply it twice (an Anchor IdlWrite appends)
                 again = rpc.call("getSignatureStatuses", [sent, {"searchTransactionHistory": False}])["value"]
                 if any(status is not None for status in again):
                     continue
+                if not resend:
+                    # getSignatureStatuses takes no minContextSlot, so a lagging node may still hide it
+                    rpc.saw_slot(seen_slot)
+                    raise ExpiredUnconfirmed(f"{label}: blockhash expired with no status for {sent}")
                 log(f"{label}: blockhash expired (attempt {attempt + 1}/{attempts}), resending")
                 break
             try:
@@ -1409,26 +1427,77 @@ def verified_build_funding(rpc: Rpc, onchain: dict, record: Ix) -> int:
     return rent_topup(rpc.balance(onchain["signer"]), need, rpc.rent(0)) if need else 0
 
 
-# Anchor's legacy IDL handlers, by the name each logs. They are gone from Anchor 1.0 and from a `no-idl` build;
-# a `no-log-ix-name` build keeps them without the names, and is refused too.
+# Anchor's legacy IDL handlers. Anchor 1.0 removed them, and a `no-idl` build has none: the IDL buffers and
+# proposal of such a program cannot execute.
 ANCHOR_IDL_HANDLERS_BEFORE = ("IdlCreateBuffer", "IdlWrite", "IdlSetAuthority", "IdlCloseAccount")
 ANCHOR_IDL_HANDLERS_AFTER = ("IdlSetBuffer", "IdlResizeAccount", "IdlCloseAccount")
+# What Anchor 0.27 to 0.31 return when the handler runs on the probe's accounts below (checked on both on a test
+# validator); a program without it fails otherwise (Anchor: InstructionFallbackNotFound, 101).
+ANCHOR_ACCOUNT_NOT_INITIALIZED = 3012
+ANCHOR_CONSTRAINT_ZERO = 2013
 
 
 def missing_anchor_idl_handlers(code: bytes, handlers: tuple[str, ...]) -> list[str]:
+    """A heuristic: the handlers whose log name is not in the binary. A binary can hold a name without
+    dispatching its instruction, and a `no-log-ix-name` build dispatches it without the name."""
     return [h for h in handlers if f"Instruction: {h}".encode() not in code]
 
 
-def check_anchor_idl_handlers(rpc: Rpc, onchain: dict, built: bytes):
-    """The deployed program runs the write job's and the cleanup's IDL instructions, the build (deployed by the
-    time the IDL proposal executes) the proposal's and its abort's."""
-    deployed = rpc.account(onchain["programdata"])["data"][BPF_PROGRAMDATA_HEADER:]
-    for what, code, handlers in (("the deployed program", deployed, ANCHOR_IDL_HANDLERS_BEFORE),
-                                 ("the build", built, ANCHOR_IDL_HANDLERS_AFTER)):
-        missing = missing_anchor_idl_handlers(code, handlers)
-        if missing:
-            raise Failure(f"idl-account = anchor: {what} lacks Anchor's IDL instructions {missing} (Anchor 1.0 "
-                          "removed them; a no-idl build has none), so the IDL buffers or proposal could not execute")
+def undispatched_anchor_idl_handlers(rpc: Rpc, program: str, idl_account: str, payer: str) -> list[str]:
+    """The deployed program's IDL handlers, among those the write job and the cleanup run, that a simulation
+    shows it does not dispatch: each runs on an account that makes the handler itself fail with a known error
+    (an absent account; for IdlCreateBuffer the existing IDL account, not a zeroed one). `payer` pays the
+    simulated fee, so it must hold lamports; nothing is signed or sent."""
+    absent = b58encode(os.urandom(32))
+    authority = b58encode(os.urandom(32))
+    probes = {
+        "IdlCreateBuffer": (ix_anchor_idl_create_buffer(program, idl_account, authority), ANCHOR_CONSTRAINT_ZERO),
+        "IdlWrite": (ix_anchor_idl_write(program, absent, authority, b"\0"), ANCHOR_ACCOUNT_NOT_INITIALIZED),
+        "IdlSetAuthority": (ix_anchor_idl_set_authority(program, absent, authority, authority),
+                            ANCHOR_ACCOUNT_NOT_INITIALIZED),
+        "IdlCloseAccount": (ix_anchor_idl_close_buffer(program, absent, authority, authority),
+                            ANCHOR_ACCOUNT_NOT_INITIALIZED),
+    }
+    missing = []
+    for name, (ix, expected) in probes.items():
+        message, signers = compile_message(payer, [ix], SYSTEM_PROGRAM)
+        tx = _compact_u16(len(signers)) + bytes(64 * len(signers)) + message
+        result = rpc.call("simulateTransaction", [base64.b64encode(tx).decode(), {
+            "encoding": "base64", "sigVerify": False, "replaceRecentBlockhash": True, "commitment": "confirmed"}])
+        err = result["value"]["err"]
+        if err != {"InstructionError": [0, {"Custom": expected}]}:
+            log(f"{name} simulated on {program}: {json.dumps(err)}, expected custom error {expected}")
+            missing.append(name)
+    return missing
+
+
+def check_anchor_idl_handlers(rpc: Rpc, onchain: dict, built: bytes, payers: list[str]) -> dict:
+    """The deployed program runs the write job's and the cleanup's IDL instructions: simulated when an account
+    can pay the simulation's fee, else its log names are looked for. The build, deployed by the time the IDL
+    proposal executes, runs the proposal's and its abort's; it is not on chain yet, so only its names are."""
+    # the fee must leave the payer rent exempt, or the simulation fails before the program runs
+    least = rpc.rent(0) + FEE_MARGIN_LAMPORTS // 100
+    payer = next((p for p in payers if p and (a := rpc.account(p)) and a["owner"] == SYSTEM_PROGRAM
+                  and not a["data"] and a["lamports"] >= least), None)
+    if payer:
+        how = f"simulated, fee payer {payer}"
+        missing = undispatched_anchor_idl_handlers(rpc, onchain["program"], onchain["anchor_idl"]["address"], payer)
+    else:
+        how = "by log name (no account to pay a simulation)"
+        deployed = rpc.account(onchain["programdata"])["data"][BPF_PROGRAMDATA_HEADER:]
+        missing = missing_anchor_idl_handlers(deployed, ANCHOR_IDL_HANDLERS_BEFORE)
+    if missing:
+        raise Failure(f"idl-account = anchor: the deployed program does not run Anchor's IDL instructions {missing} "
+                      f"({how}), which write and close the IDL buffers")
+    missing = missing_anchor_idl_handlers(built, ANCHOR_IDL_HANDLERS_AFTER)
+    if missing:
+        raise Failure(f"idl-account = anchor: the build lacks Anchor's IDL instructions {missing} (by log name, a "
+                      "heuristic), which the IDL proposal runs after the upgrade (Anchor 1.0 removed them; a no-idl "
+                      "build has none)")
+    checks = {"deployed": how, "build": "by log name, a heuristic: a build holding the names without dispatching "
+                                        "the instructions passes, and its IDL proposal then fails"}
+    log(f"Anchor IDL instructions: {json.dumps(checks)}")
+    return checks
 
 
 def anchor_idl_plan(rpc: Rpc, onchain: dict, raw: bytes, packed: bytes) -> tuple[dict, dict]:
@@ -1475,7 +1544,8 @@ def cmd_plan(args):
         idl, idl_costs = anchor_idl_plan(rpc, onchain, raw, packed)
         costs.update(idl_costs)
         if idl["mode"] != "unchanged":
-            check_anchor_idl_handlers(rpc, onchain, code)
+            idl["handler_check"] = check_anchor_idl_handlers(
+                rpc, onchain, code, [onchain["idl_authority"], args.refund_to, args.proposer])
             txs += 1 + -(-len(packed) // ANCHOR_IDL_WRITE_CHUNK)
     elif args.idl and Path(args.idl).is_file():
         if onchain.get("multisig"):
@@ -1589,9 +1659,22 @@ def write_anchor_idl_buffer(args, plan: dict):
         ixs += [ix_create_account_with_seed(payer.pubkey, buffer.pubkey, ANCHOR_IDL_EMPTY_SEED,
                                             rpc.rent(ANCHOR_IDL_HEADER), ANCHOR_IDL_HEADER, program),
                 ix_anchor_idl_create_buffer(program, empty, payer.pubkey)]
-    send_and_confirm(rpc, payer, ixs, (buffer,), args.compute_unit_price, "create Anchor IDL buffer")
+    # Sent again only when the account says it did not land: a repeat would fail (the account exists) and
+    # fail the run.
+    for _ in range(ANCHOR_IDL_SEND_ATTEMPTS):
+        if rpc.account(buffer.pubkey) is not None:
+            break
+        try:
+            send_and_confirm(rpc, payer, ixs, (buffer,), args.compute_unit_price, "create Anchor IDL buffer",
+                             resend=False)
+            break
+        except ExpiredUnconfirmed as e:
+            log(f"{e}; reading the buffer to decide")
+    else:
+        raise Failure(f"Anchor IDL buffer {buffer.pubkey}: not created after {ANCHOR_IDL_SEND_ATTEMPTS} attempts")
     # IdlWrite appends rather than writing at an offset (Program Metadata's Write takes one): each chunk
-    # continues from the data_len on chain, so none is appended twice
+    # continues from the data_len on chain, and only that decides whether a chunk is sent again
+    sends: dict[int, int] = {}
     while True:
         entry = parse_anchor_idl(rpc.account(buffer.pubkey), buffer.pubkey)
         offset = entry["data_length"]
@@ -1599,9 +1682,15 @@ def write_anchor_idl_buffer(args, plan: dict):
             raise Failure(f"Anchor IDL buffer {buffer.pubkey} holds {offset} bytes that are not the built IDL's")
         if offset == len(packed):
             break
-        send_and_confirm(rpc, payer, [ix_anchor_idl_write(program, buffer.pubkey, payer.pubkey,
-                                                          packed[offset:offset + ANCHOR_IDL_WRITE_CHUNK])],
-                         (), args.compute_unit_price, f"Anchor IDL write at {offset}")
+        sends[offset] = sends.get(offset, 0) + 1
+        if sends[offset] > ANCHOR_IDL_SEND_ATTEMPTS:
+            raise Failure(f"Anchor IDL write at {offset}: not landed after {ANCHOR_IDL_SEND_ATTEMPTS} attempts")
+        try:
+            send_and_confirm(rpc, payer, [ix_anchor_idl_write(program, buffer.pubkey, payer.pubkey,
+                                                              packed[offset:offset + ANCHOR_IDL_WRITE_CHUNK])],
+                             (), args.compute_unit_price, f"Anchor IDL write at {offset}", resend=False)
+        except ExpiredUnconfirmed as e:
+            log(f"{e}; reading the buffer to decide")
     check_anchor_idl_buffer(rpc, program, buffer.pubkey, packed, payer.pubkey)
     if empty:
         check_anchor_idl_buffer(rpc, program, empty, b"", payer.pubkey)

@@ -345,6 +345,55 @@ class Scenario:
         assert self.rpc.account(result["idl_buffer"]) is None and self.rpc.account(empty) is None, "IDL buffers closed"
 
 
+def outgrowing(work: Path, so: str, start: str, name: str, growth: int) -> str:
+    """`so`, or a copy padded with zeros so that it exceeds the `start` binary by `growth` bytes. Trailing
+    zeros change neither the program nor its executable hash, so the scenario holds for any build size."""
+    code = Path(so).read_bytes()
+    size = (work / start).stat().st_size + growth
+    if len(code) >= size:
+        return so
+    (work / name).write_bytes(code.ljust(size, b"\0"))
+    print(f"{name}: {Path(so).name} padded from {len(code)} to {size} bytes")
+    return str(work / name)
+
+
+class HiddenWrite:
+    """Within it, the first Anchor IDL write of write-idl-buffer (its second transaction) shows no status once it
+    has landed, and the height read with it is past its blockhash's: what a lagging RPC node can answer."""
+
+    def __init__(self):
+        self.firsts: list[str] = []
+        self.target: str | None = None
+        self.polling_target = False
+        self.hidden = 0
+
+    def __enter__(self):
+        real = self.real = pb.Rpc.call
+
+        def call(rpc, method, params=None, attempts=6):
+            result = real(rpc, method, params, attempts)
+            if method == "getSignatureStatuses":
+                first = params[0][0]
+                if first not in self.firsts:
+                    self.firsts.append(first)
+                landed = any(s and s.get("confirmationStatus") in ("confirmed", "finalized") for s in result["value"])
+                if self.target is None and len(self.firsts) == 2 and first == self.firsts[1] and landed:
+                    self.target = first
+                self.polling_target = first == self.target
+                if self.polling_target:
+                    self.hidden += 1
+                    return {**result, "value": [None] * len(result["value"])}
+            if method == "getEpochInfo" and self.polling_target:
+                return {**result, "blockHeight": 2**62}
+            return result
+
+        pb.Rpc.call = call
+        return self
+
+    def __exit__(self, *exc):
+        pb.Rpc.call = self.real
+
+
 def big_idl(path: Path, entries: int, seed: str):
     """An IDL whose zlib form exceeds what one proposal transaction may add to an account."""
     noise = [hashlib.sha256(f"{seed}{i}".encode()).hexdigest() for i in range(entries)]
@@ -364,8 +413,9 @@ def multisig_scenarios(args, work: Path, rpc: pb.Rpc, keys: dict[str, pb.Keypair
     assert pb.read_program(rpc, n.program)["authority"] == multisig.signer
 
     # n1: the build outgrows the program data; the upgrade needs the executor's signature
+    grown = outgrowing(work, new_so, "otter.so", "new-n.so", 10 * pb.CPI_GROWTH_LIMIT)
     before = pb.read_program(rpc, n.program)
-    result = n.propose(new_so, None, "n1", multisig, executor.pubkey)
+    result = n.propose(grown, None, "n1", multisig, executor.pubkey)
     artifact, extend = result["multisig"], result["plan"]["extend"]
     assert extend and extend["mode"] == ("proposer" if mainnet_like else "proposal"), extend
     extensions = [] if mainnet_like else [f"extend-{i}" for i in range(1, len(extend["steps"]) + 1)]
@@ -399,7 +449,7 @@ def multisig_scenarios(args, work: Path, rpc: pb.Rpc, keys: dict[str, pb.Keypair
         print(f"upgrade without the executor refused as expected: {str(e).splitlines()[0][:100]}")
     assert pb.read_program(rpc, n.program)["hash"] == before["hash"]
     multisig.execute(tx, upgrade, (executor,))
-    n.check_upgraded(new_so, result, None)
+    n.check_upgraded(grown, result, None)
     print(f"[{label}] n1: multisig upgrade with {len(extensions)} extension(s), executor required")
 
     # n2: the IDL account holds more lamports than its rent and grows in one step; the verified-build
@@ -458,41 +508,67 @@ def multisig_scenarios(args, work: Path, rpc: pb.Rpc, keys: dict[str, pb.Keypair
     n.check_upgraded(new_so, result, None)
     n.check_anchor_idl(result, str(small))
 
-    def refused(what: str, *argv: str):
-        try:
-            tool(*argv)
-        except subprocess.CalledProcessError:
-            print(f"{what}: refused, as expected")
-            return
-        raise AssertionError(f"{what}: not refused")
+    def refused(what: str, expected: str, *argv: str):
+        result = subprocess.run([sys.executable, "-I", TOOL, *argv], text=True, capture_output=True, check=False)
+        assert result.returncode != 0, f"{what}: not refused"
+        assert expected in result.stderr, f"{what}: refused for another reason: {result.stderr}"
+        print(f"{what}: refused, as expected ({expected})")
 
-    # a build without Anchor's IDL instructions cannot take the IDL proposal (n4 read the large IDL on chain)
-    refused("a build without the IDL instructions", "plan", "--rpc", RPC, "--onchain", str(work / "n4-onchain.json"),
-            "--so", str(work / "pm.so"), "--idl", one_step, "--out", str(work / "n5-plan.json"))
-    # an upgrade authority that changed since the plan gets no buffer
+    proposer = keys["proposer"].pubkey
+    # the plan proved by simulation that the deployed program runs the IDL instructions of the write job
+    checks = pb.read_json(str(work / "n2-plan.json"))["idl"]["handler_check"]
+    assert checks["deployed"].startswith("simulated"), checks
+    # a build without the names of the IDL instructions is refused (n4 read the large IDL on chain, so n2's
+    # IDL is a change)
+    refused("a build without the IDL instructions", "the build lacks Anchor's IDL instructions", "plan",
+            "--rpc", RPC, "--onchain", str(work / "n4-onchain.json"), "--so", str(work / "pm.so"),
+            "--idl", one_step, "--out", str(work / "n5-plan.json"))
+    # the build's check is by name, a heuristic: a binary with the names and without the handlers passes it.
+    # On chain the simulation tells: here that binary's code, the Program Metadata program, runs none of them
+    names_only = (work / "pm.so").read_bytes() + b"".join(
+        f"Instruction: {h}".encode() for h in pb.ANCHOR_IDL_HANDLERS_BEFORE + pb.ANCHOR_IDL_HANDLERS_AFTER)
+    assert not pb.missing_anchor_idl_handlers(names_only, pb.ANCHOR_IDL_HANDLERS_AFTER), "names only pass by name"
+    idl_address = pb.anchor_idl_address(n.program)
+    assert pb.undispatched_anchor_idl_handlers(rpc, pb.PROGRAM_METADATA, idl_address, refund) == list(
+        pb.ANCHOR_IDL_HANDLERS_BEFORE), "the simulation refuses a program without the handlers"
+    assert not pb.undispatched_anchor_idl_handlers(rpc, n.program, idl_address, refund)
+
+    airdrop(rpc, proposer, 5)
+    # an upgrade authority that changed since the plan gets no buffer, which stays the proposer's
+    held = n.write_program_buffer(new_so)
     stale = pb.read_json(str(work / "n4-onchain.json"))
     stale["signer"] = refund
     pb.write_json(str(work / "n4-stale-onchain.json"), stale)
-    refused("a handoff to a changed authority", "handoff", "--rpc", RPC, "--keypair", str(work / "proposer.json"),
-            "--plan", str(work / "n4-plan.json"), "--onchain", str(work / "n4-stale-onchain.json"),
-            "--program-buffer", pb.Keypair.generate().pubkey)
+    refused("a handoff to a changed authority",
+            f"the upgrade authority of {n.program} is now {multisig.signer}, the run proposes for {refund}",
+            "handoff", "--rpc", RPC, "--keypair", str(work / "proposer.json"), "--plan", str(work / "n4-plan.json"),
+            "--onchain", str(work / "n4-stale-onchain.json"), "--program-buffer", held)
+    assert pb.read_bpf_buffer(rpc, held)["authority"] == proposer, "the buffer stays the proposer's"
+    tool("close-buffers", "--rpc", RPC, "--keypair", str(work / "proposer.json"), "--refund-to", refund)
+    assert not pb.find_buffers(rpc, proposer)
 
     # a run that fails after writing the Anchor IDL buffers: close-buffers --program closes them; until then
-    # sweep --program keeps the fees of that close
-    idl_account = rpc.account(pb.anchor_idl_address(n.program))
-    airdrop(rpc, keys["proposer"].pubkey, 5)
-    tool("write-idl-buffer", "--rpc", RPC, "--keypair", str(work / "proposer.json"), "--idl", str(large),
-         "--plan", str(work / "n3-plan.json"), "--buffer-keypair", str(work / "idl-buffer-keypair.json"),
-         "--out", str(work / "idl-buffer.txt"))
-    assert len(pb.find_anchor_idl_buffers(rpc, keys["proposer"].pubkey, n.program)) == 2, "IDL and empty buffers"
+    # sweep --program keeps the fees of that close. The first chunk's write lands while the RPC shows no
+    # status for it: the writer reads the buffer instead of sending the chunk again.
+    idl_account = rpc.account(idl_address)
+    with HiddenWrite() as hidden:
+        pb.write_anchor_idl_buffer(argparse.Namespace(
+            rpc=RPC, keypair=str(work / "proposer.json"), idl=str(large), compute_unit_price=0,
+            buffer_keypair=str(work / "idl-buffer-keypair.json"), out=str(work / "idl-buffer.txt")),
+            pb.read_json(str(work / "n3-plan.json")))
+    assert hidden.target and hidden.hidden >= 2, "a landed write showed no status"
+    written = pb.parse_anchor_idl(rpc.account(Path(work / "idl-buffer.txt").read_text().strip()), "IDL buffer")
+    assert written["data"] == pb.pack_idl(large.read_bytes()), "no chunk appended twice"
+    print(f"a landed write hidden from {hidden.hidden} status reads: the buffer holds the IDL once")
+    assert len(pb.find_anchor_idl_buffers(rpc, proposer, n.program)) == 2, "IDL and empty buffers"
     tool("sweep", "--rpc", RPC, "--keypair", str(work / "proposer.json"), "--refund-to", refund, "--program", n.program)
-    assert rpc.balance(keys["proposer"].pubkey) == rpc.rent(0) + pb.CLOSE_FEE_RESERVE, "the sweep keeps the reserve"
+    assert rpc.balance(proposer) == rpc.rent(0) + pb.CLOSE_FEE_RESERVE, "the sweep keeps the reserve"
     tool("close-buffers", "--rpc", RPC, "--keypair", str(work / "proposer.json"), "--refund-to", refund,
          "--program", n.program)
     tool("sweep", "--rpc", RPC, "--keypair", str(work / "proposer.json"), "--refund-to", refund, "--program", n.program)
-    assert not pb.find_anchor_idl_buffers(rpc, keys["proposer"].pubkey, n.program)
-    assert rpc.balance(keys["proposer"].pubkey) == 0
-    assert rpc.account(pb.anchor_idl_address(n.program)) == idl_account, "the IDL account is left alone"
+    assert not pb.find_anchor_idl_buffers(rpc, proposer, n.program) and not pb.find_buffers(rpc, proposer)
+    assert rpc.balance(proposer) == 0
+    assert rpc.account(idl_address) == idl_account, "the IDL account is left alone"
     print(f"[{label}] multisig scenarios passed")
 
 
@@ -524,17 +600,12 @@ def run_suite(args, mainnet_like: bool):
     needed = pb.ANCHOR_IDL_HEADER + len(pb.pack_idl(one_step.read_bytes()))
     initial = json.dumps({"address": program_n, "metadata": {"name": "initial"}, "instructions": []})
     idl_file = anchor_idl_account(work, program_n, treasury, initial.encode(), (needed + 300 + 128) * 6960 - 1234)
-    # n starts as the largest other binary smaller than the build, so that the build outgrows it
-    new_size = (work / "new.so").stat().st_size
-    smaller = sorted((f.stat().st_size, f.name) for f in (work / name for name in (
-        "executor.so", "pm.so", "msig.so", "otter.so")) if f.stat().st_size < new_size)
-    if not smaller:
-        raise SystemExit(f"new.so ({new_size} bytes) is smaller than every binary the multisig scenario starts from")
     validator = Validator(
         args.image, work,
-        # g starts as the 47800-byte Program Metadata binary and is upgraded to the 351576-byte build
+        # g starts as the Program Metadata binary, n as the otter-verify one; each is upgraded to the build,
+        # padded where needed so that it outgrows them (outgrowing)
         [(program_a, "old.so", treasury), (program_b, "old.so", treasury), (program_g, "pm.so", treasury),
-         (program_n, smaller[-1][1], multisig.signer)],
+         (program_n, "otter.so", multisig.signer)],
         [(pb.PROGRAM_METADATA, "pm.so"), (executor, "executor.so"), (MULTISIG_PROGRAM, "msig.so"),
          (pb.OTTER_VERIFY, "otter.so")],
         [pb.FEATURE_EXTEND_PROGRAM_CHECKED] if mainnet_like else [],
@@ -551,12 +622,13 @@ def run_suite(args, mainnet_like: bool):
         # growth: the build outgrows the program data
         g = Scenario(work, args.image, rpc, program_g, keys, governance)
         before = pb.read_program(rpc, program_g)
-        result = g.propose(new_so, None, "g1")
+        grown = outgrowing(work, new_so, "pm.so", "new-g.so", pb.LOADER_MIN_EXTEND)
+        result = g.propose(grown, None, "g1")
         extend = result["plan"]["extend"]
         assert extend and extend["mode"] == ("proposer" if mainnet_like else "proposal"), extend
         after_write = pb.read_program(rpc, program_g)
         if mainnet_like:
-            assert after_write["capacity"] >= Path(new_so).stat().st_size, "proposer extended before the vote"
+            assert after_write["capacity"] >= Path(grown).stat().st_size, "proposer extended before the vote"
             assert after_write["hash"] == before["hash"], "the deployed code is untouched"
             assert len(result["payloads"]["upgrade"]) == 1, "the proposal is the upgrade alone"
         else:
@@ -569,7 +641,7 @@ def run_suite(args, mainnet_like: bool):
             except pb.Failure as e:
                 print(f"early upgrade refused as expected: {str(e).splitlines()[0][:100]}")
         governance.execute(result["payloads"]["upgrade"])
-        g.check_upgraded(new_so, result, None)
+        g.check_upgraded(grown, result, None)
         print(f"[{label}] growth: {extend['mode']} extended {extend['bytes']} bytes in "
               f"{len(extend['steps'])} step(s), rent {pb.sol(extend['rent'])} SOL")
 
