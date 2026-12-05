@@ -484,11 +484,10 @@ jobs:
     outputs:
       buffer: ${{ steps.buffer.outputs.buffer }}
       idl-buffer: ${{ steps.idl.outputs.idl-buffer }}
+      anchor-idl-program: ${{ steps.anchor-idl.outputs.program }}
     env:
       RPC_URL: ${{ secrets.PROGRAM_BUFFER_RPC_URL || inputs.rpc-url }}
       PROGRAM_ID: ${{ inputs.program-id }}
-      # Anchor IDL buffers come only from a multisig or idl-account anchor caller; others skip scanning the program
-      ANCHOR_IDL_PROGRAM: ${{ (inputs.multisig != '' || inputs.idl-account == 'anchor') && inputs.program-id || '' }}
       PROPOSER: ${{ inputs.proposer }}
       REFUND_TO: ${{ inputs.refund-to }}
       EXECUTOR: ${{ inputs.executor }}
@@ -505,6 +504,18 @@ jobs:
         with:
           name: program-buffer-build
           path: pb
+
+      # Only a run whose resolved idl-account (input or settings file) is anchor writes Anchor IDL buffers. The
+      # cleanup scans the program for them only then, never a governance program's possibly many accounts.
+      - name: Where Anchor IDL buffers can be
+        id: anchor-idl
+        shell: bash
+        run: |
+          set -euo pipefail
+          account=$(python3 -I -c 'import json; print(json.load(open("pb/settings.json")).get("idl-account", ""))')
+          program=""
+          if [[ "$account" == anchor ]]; then program="$PROGRAM_ID"; fi
+          echo "program=$program" >> "$GITHUB_OUTPUT"
 
       - id: tools
         uses: $/actions/program-buffer
@@ -605,6 +616,7 @@ jobs:
         shell: bash
         env:
           PB: ${{ steps.tools.outputs.script }}
+          ANCHOR_IDL_PROGRAM: ${{ steps.anchor-idl.outputs.program }}
         run: |
           python3 -I "$PB" close-buffers --rpc "$RPC_URL" --keypair "$RUNNER_TEMP/proposer.json" --refund-to "$REFUND_TO" \
             --program "$ANCHOR_IDL_PROGRAM"
@@ -614,7 +626,10 @@ jobs:
         shell: bash
         env:
           PB: ${{ steps.tools.outputs.script }}
-        run: python3 -I "$PB" sweep --rpc "$RPC_URL" --keypair "$RUNNER_TEMP/proposer.json" --refund-to "$REFUND_TO"
+          ANCHOR_IDL_PROGRAM: ${{ steps.anchor-idl.outputs.program }}
+        run: |
+          python3 -I "$PB" sweep --rpc "$RPC_URL" --keypair "$RUNNER_TEMP/proposer.json" --refund-to "$REFUND_TO" \
+            --program "$ANCHOR_IDL_PROGRAM"
 
       - name: Remove the keys
         if: always()
@@ -633,8 +648,8 @@ jobs:
     env:
       RPC_URL: ${{ secrets.PROGRAM_BUFFER_RPC_URL || inputs.rpc-url }}
       PROGRAM_ID: ${{ inputs.program-id }}
-      # Anchor IDL buffers come only from a multisig or idl-account anchor caller; others skip scanning the program
-      ANCHOR_IDL_PROGRAM: ${{ (inputs.multisig != '' || inputs.idl-account == 'anchor') && inputs.program-id || '' }}
+      # what the write job resolved: empty unless its idl-account is anchor
+      ANCHOR_IDL_PROGRAM: ${{ needs.write.outputs.anchor-idl-program }}
       PROPOSER: ${{ inputs.proposer }}
       REFUND_TO: ${{ inputs.refund-to }}
       EXECUTOR: ${{ inputs.executor }}
@@ -724,7 +739,9 @@ jobs:
         shell: bash
         env:
           PB: ${{ steps.tools.outputs.script }}
-        run: python3 -I "$PB" sweep --rpc "$RPC_URL" --keypair "$RUNNER_TEMP/proposer.json" --refund-to "$REFUND_TO"
+        run: |
+          python3 -I "$PB" sweep --rpc "$RPC_URL" --keypair "$RUNNER_TEMP/proposer.json" --refund-to "$REFUND_TO" \
+            --program "$ANCHOR_IDL_PROGRAM"
 
       - name: Remove the key
         if: always()
@@ -742,8 +759,8 @@ jobs:
     env:
       RPC_URL: ${{ secrets.PROGRAM_BUFFER_RPC_URL || inputs.rpc-url }}
       PROGRAM_ID: ${{ inputs.program-id }}
-      # Anchor IDL buffers come only from a multisig or idl-account anchor caller; others skip scanning the program
-      ANCHOR_IDL_PROGRAM: ${{ (inputs.multisig != '' || inputs.idl-account == 'anchor') && inputs.program-id || '' }}
+      # what the write job resolved: empty unless its idl-account is anchor
+      ANCHOR_IDL_PROGRAM: ${{ needs.write.outputs.anchor-idl-program }}
       PROPOSER: ${{ inputs.proposer }}
       REFUND_TO: ${{ inputs.refund-to }}
     steps:
@@ -773,7 +790,9 @@ jobs:
         shell: bash
         env:
           PB: ${{ steps.tools.outputs.script }}
-        run: python3 -I "$PB" sweep --rpc "$RPC_URL" --keypair "$RUNNER_TEMP/proposer.json" --refund-to "$REFUND_TO"
+        run: |
+          python3 -I "$PB" sweep --rpc "$RPC_URL" --keypair "$RUNNER_TEMP/proposer.json" --refund-to "$REFUND_TO" \
+            --program "$ANCHOR_IDL_PROGRAM"
 
       - name: Remove the key
         if: always()

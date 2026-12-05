@@ -404,7 +404,8 @@ def multisig_scenarios(args, work: Path, rpc: pb.Rpc, keys: dict[str, pb.Keypair
 
     # n2: the IDL account holds more lamports than its rent and grows in one step; the verified-build
     # record is paid by the multisig signer, which the handoff funds
-    result = n.propose(old_so, args.idl, "n2", multisig, executor.pubkey, verified_build=True)
+    one_step = str(work / "idl-m-one.json")
+    result = n.propose(old_so, one_step, "n2", multisig, executor.pubkey, verified_build=True)
     idl = result["plan"]["idl"]
     resize = idl["resize"]
     assert idl["account"] == "anchor" and idl["mode"] == "update" and len(resize["steps"]) == 1, idl
@@ -418,7 +419,7 @@ def multisig_scenarios(args, work: Path, rpc: pb.Rpc, keys: dict[str, pb.Keypair
     assert len(groups) == 2, [len(g) for g in groups]
     governance.execute(groups)
     n.check_upgraded(old_so, result, None)
-    n.check_anchor_idl(result, args.idl)
+    n.check_anchor_idl(result, one_step)
     vb = rpc.account(pb.otter_verify_address(n.program, multisig.signer))
     assert vb and vb["owner"] == pb.OTTER_VERIFY and rpc.balance(multisig.signer) == 0, "the signer paid the record"
     print(f"[{label}] n2: IDL resized {resize['from']} -> {resize['to']}, verified-build record {pb.sol(record)} SOL")
@@ -432,6 +433,8 @@ def multisig_scenarios(args, work: Path, rpc: pb.Rpc, keys: dict[str, pb.Keypair
     groups = result["idl_payloads"]["idl"]
     assert len(groups) == len(resize["steps"]) + 1
     assert result["idl_payloads"]["abort"] == groups[-1:], "the abort closes what the last transaction closes"
+    abort_manifest = (Path(result["out_dir"]) / "idl-abort.yaml").read_text()
+    assert "none of whose transactions executed" in abort_manifest, "idl-abort says when it applies"
     governance.execute(groups[:1])
     assert pb.parse_anchor_idl(rpc.account(pb.anchor_idl_address(n.program)), "IDL")["data_length"] == 0
     governance.execute(groups[1:])
@@ -446,7 +449,8 @@ def multisig_scenarios(args, work: Path, rpc: pb.Rpc, keys: dict[str, pb.Keypair
     print(f"[{label}] n3: IDL resized in {len(resize['steps'])} steps, upgrade aborted through the multisig")
 
     # n4: a smaller IDL fits the account, no resize
-    small = work / "idl-small.json"
+    small = work / "idl-m-small.json"
+    big_idl(small, 40, "s")
     result = n.propose(new_so, str(small), "n4", multisig, executor.pubkey)
     assert not result["plan"]["idl"]["resize"] and len(result["idl_payloads"]["idl"]) == 1
     multisig.run(result["multisig"]["transactions"], (executor,))
@@ -454,16 +458,38 @@ def multisig_scenarios(args, work: Path, rpc: pb.Rpc, keys: dict[str, pb.Keypair
     n.check_upgraded(new_so, result, None)
     n.check_anchor_idl(result, str(small))
 
-    # a run that fails after writing the Anchor IDL buffers: close-buffers --program closes them
+    def refused(what: str, *argv: str):
+        try:
+            tool(*argv)
+        except subprocess.CalledProcessError:
+            print(f"{what}: refused, as expected")
+            return
+        raise AssertionError(f"{what}: not refused")
+
+    # a build without Anchor's IDL instructions cannot take the IDL proposal (n4 read the large IDL on chain)
+    refused("a build without the IDL instructions", "plan", "--rpc", RPC, "--onchain", str(work / "n4-onchain.json"),
+            "--so", str(work / "pm.so"), "--idl", one_step, "--out", str(work / "n5-plan.json"))
+    # an upgrade authority that changed since the plan gets no buffer
+    stale = pb.read_json(str(work / "n4-onchain.json"))
+    stale["signer"] = refund
+    pb.write_json(str(work / "n4-stale-onchain.json"), stale)
+    refused("a handoff to a changed authority", "handoff", "--rpc", RPC, "--keypair", str(work / "proposer.json"),
+            "--plan", str(work / "n4-plan.json"), "--onchain", str(work / "n4-stale-onchain.json"),
+            "--program-buffer", pb.Keypair.generate().pubkey)
+
+    # a run that fails after writing the Anchor IDL buffers: close-buffers --program closes them; until then
+    # sweep --program keeps the fees of that close
     idl_account = rpc.account(pb.anchor_idl_address(n.program))
     airdrop(rpc, keys["proposer"].pubkey, 5)
     tool("write-idl-buffer", "--rpc", RPC, "--keypair", str(work / "proposer.json"), "--idl", str(large),
          "--plan", str(work / "n3-plan.json"), "--buffer-keypair", str(work / "idl-buffer-keypair.json"),
          "--out", str(work / "idl-buffer.txt"))
     assert len(pb.find_anchor_idl_buffers(rpc, keys["proposer"].pubkey, n.program)) == 2, "IDL and empty buffers"
+    tool("sweep", "--rpc", RPC, "--keypair", str(work / "proposer.json"), "--refund-to", refund, "--program", n.program)
+    assert rpc.balance(keys["proposer"].pubkey) == rpc.rent(0) + pb.CLOSE_FEE_RESERVE, "the sweep keeps the reserve"
     tool("close-buffers", "--rpc", RPC, "--keypair", str(work / "proposer.json"), "--refund-to", refund,
          "--program", n.program)
-    tool("sweep", "--rpc", RPC, "--keypair", str(work / "proposer.json"), "--refund-to", refund)
+    tool("sweep", "--rpc", RPC, "--keypair", str(work / "proposer.json"), "--refund-to", refund, "--program", n.program)
     assert not pb.find_anchor_idl_buffers(rpc, keys["proposer"].pubkey, n.program)
     assert rpc.balance(keys["proposer"].pubkey) == 0
     assert rpc.account(pb.anchor_idl_address(n.program)) == idl_account, "the IDL account is left alone"
@@ -492,16 +518,23 @@ def run_suite(args, mainnet_like: bool):
     # Anchor program runs at
     program_n = json.loads(Path(args.idl).read_text())["address"]
     # its Anchor IDL account, as liquid staking's: small, holding more lamports than its rent (paid at an
-    # older, higher rent), authority the treasury
-    needed = pb.ANCHOR_IDL_HEADER + len(pb.pack_idl(Path(args.idl).read_bytes()))
+    # older, higher rent), authority the treasury; n2's IDL, of a fixed size, grows it in one step
+    one_step = work / "idl-m-one.json"
+    big_idl(one_step, 100, "one")
+    needed = pb.ANCHOR_IDL_HEADER + len(pb.pack_idl(one_step.read_bytes()))
     initial = json.dumps({"address": program_n, "metadata": {"name": "initial"}, "instructions": []})
     idl_file = anchor_idl_account(work, program_n, treasury, initial.encode(), (needed + 300 + 128) * 6960 - 1234)
+    # n starts as the largest other binary smaller than the build, so that the build outgrows it
+    new_size = (work / "new.so").stat().st_size
+    smaller = sorted((f.stat().st_size, f.name) for f in (work / name for name in (
+        "executor.so", "pm.so", "msig.so", "otter.so")) if f.stat().st_size < new_size)
+    if not smaller:
+        raise SystemExit(f"new.so ({new_size} bytes) is smaller than every binary the multisig scenario starts from")
     validator = Validator(
         args.image, work,
-        # g starts as the 47800-byte Program Metadata binary and is upgraded to the 351576-byte build;
-        # n as the 269648-byte otter-verify binary
+        # g starts as the 47800-byte Program Metadata binary and is upgraded to the 351576-byte build
         [(program_a, "old.so", treasury), (program_b, "old.so", treasury), (program_g, "pm.so", treasury),
-         (program_n, "otter.so", multisig.signer)],
+         (program_n, smaller[-1][1], multisig.signer)],
         [(pb.PROGRAM_METADATA, "pm.so"), (executor, "executor.so"), (MULTISIG_PROGRAM, "msig.so"),
          (pb.OTTER_VERIFY, "otter.so")],
         [pb.FEATURE_EXTEND_PROGRAM_CHECKED] if mainnet_like else [],

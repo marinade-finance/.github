@@ -18,8 +18,8 @@ on:
         type: string
       program-id:
         description: >-
-          The program whose Anchor IDL buffers the proposer still holds are closed too (idl-account anchor).
-          Empty closes only the BPF loader and Program Metadata buffers.
+          The program whose Anchor IDL buffers the proposer still holds are closed too (idl-account anchor), and
+          counted as open by the sweep. Empty closes only the BPF loader and Program Metadata buffers.
         required: false
         default: ""
         type: string
@@ -114,7 +114,9 @@ jobs:
         shell: bash
         env:
           PB: ${{ steps.tools.outputs.script }}
-        run: python3 -I "$PB" sweep --rpc "$RPC_URL" --keypair "$RUNNER_TEMP/proposer.json" --refund-to "$REFUND_TO"
+        run: |
+          python3 -I "$PB" sweep --rpc "$RPC_URL" --keypair "$RUNNER_TEMP/proposer.json" --refund-to "$REFUND_TO" \
+            --program "$PROGRAM_ID"
 
       - name: Remove the key
         if: always()

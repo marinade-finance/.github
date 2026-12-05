@@ -719,6 +719,11 @@ def send_and_confirm(rpc: Rpc, payer: Keypair, ixs: list[Ix], extra_signers: tup
                 raise Failure(f"{label}: transaction {failed[0]} failed: {failed[1]}")
             height = rpc.call("getBlockHeight", [{"commitment": "confirmed"}])
             if height > deadline_height:
+                # the statuses above were read before this height: a transaction that landed in between shows
+                # only now, and sending another would apply it twice (an Anchor IdlWrite appends)
+                again = rpc.call("getSignatureStatuses", [sent, {"searchTransactionHistory": False}])["value"]
+                if any(status is not None for status in again):
+                    continue
                 log(f"{label}: blockhash expired (attempt {attempt + 1}/{attempts}), resending")
                 break
             try:
@@ -1404,6 +1409,28 @@ def verified_build_funding(rpc: Rpc, onchain: dict, record: Ix) -> int:
     return rent_topup(rpc.balance(onchain["signer"]), need, rpc.rent(0)) if need else 0
 
 
+# Anchor's legacy IDL handlers, by the name each logs. They are gone from Anchor 1.0 and from a `no-idl` build;
+# a `no-log-ix-name` build keeps them without the names, and is refused too.
+ANCHOR_IDL_HANDLERS_BEFORE = ("IdlCreateBuffer", "IdlWrite", "IdlSetAuthority", "IdlCloseAccount")
+ANCHOR_IDL_HANDLERS_AFTER = ("IdlSetBuffer", "IdlResizeAccount", "IdlCloseAccount")
+
+
+def missing_anchor_idl_handlers(code: bytes, handlers: tuple[str, ...]) -> list[str]:
+    return [h for h in handlers if f"Instruction: {h}".encode() not in code]
+
+
+def check_anchor_idl_handlers(rpc: Rpc, onchain: dict, built: bytes):
+    """The deployed program runs the write job's and the cleanup's IDL instructions, the build (deployed by the
+    time the IDL proposal executes) the proposal's and its abort's."""
+    deployed = rpc.account(onchain["programdata"])["data"][BPF_PROGRAMDATA_HEADER:]
+    for what, code, handlers in (("the deployed program", deployed, ANCHOR_IDL_HANDLERS_BEFORE),
+                                 ("the build", built, ANCHOR_IDL_HANDLERS_AFTER)):
+        missing = missing_anchor_idl_handlers(code, handlers)
+        if missing:
+            raise Failure(f"idl-account = anchor: {what} lacks Anchor's IDL instructions {missing} (Anchor 1.0 "
+                          "removed them; a no-idl build has none), so the IDL buffers or proposal could not execute")
+
+
 def anchor_idl_plan(rpc: Rpc, onchain: dict, raw: bytes, packed: bytes) -> tuple[dict, dict]:
     """The IDL entry of the plan and its costs, for the program's Anchor IDL account."""
     anchor = onchain["anchor_idl"]
@@ -1448,6 +1475,7 @@ def cmd_plan(args):
         idl, idl_costs = anchor_idl_plan(rpc, onchain, raw, packed)
         costs.update(idl_costs)
         if idl["mode"] != "unchanged":
+            check_anchor_idl_handlers(rpc, onchain, code)
             txs += 1 + -(-len(packed) // ANCHOR_IDL_WRITE_CHUNK)
     elif args.idl and Path(args.idl).is_file():
         if onchain.get("multisig"):
@@ -1562,7 +1590,15 @@ def write_anchor_idl_buffer(args, plan: dict):
                                             rpc.rent(ANCHOR_IDL_HEADER), ANCHOR_IDL_HEADER, program),
                 ix_anchor_idl_create_buffer(program, empty, payer.pubkey)]
     send_and_confirm(rpc, payer, ixs, (buffer,), args.compute_unit_price, "create Anchor IDL buffer")
-    for offset in range(0, len(packed), ANCHOR_IDL_WRITE_CHUNK):
+    # IdlWrite appends rather than writing at an offset (Program Metadata's Write takes one): each chunk
+    # continues from the data_len on chain, so none is appended twice
+    while True:
+        entry = parse_anchor_idl(rpc.account(buffer.pubkey), buffer.pubkey)
+        offset = entry["data_length"]
+        if entry["data"] != packed[:offset]:
+            raise Failure(f"Anchor IDL buffer {buffer.pubkey} holds {offset} bytes that are not the built IDL's")
+        if offset == len(packed):
+            break
         send_and_confirm(rpc, payer, [ix_anchor_idl_write(program, buffer.pubkey, payer.pubkey,
                                                           packed[offset:offset + ANCHOR_IDL_WRITE_CHUNK])],
                          (), args.compute_unit_price, f"Anchor IDL write at {offset}")
@@ -1654,9 +1690,12 @@ def cmd_handoff(args):
     plan = read_json(args.plan)
     onchain = read_json(args.onchain)
     authority = onchain["signer"]
+    current = read_program(rpc, plan["program"])
+    if current["authority"] != authority:
+        raise Failure(f"the upgrade authority of {plan['program']} is now {current['authority']}, the run proposes for "
+                      f"{authority}: the buffer would go to a key that cannot upgrade; start a new run")
     ixs = [ix_bpf_set_buffer_authority(args.program_buffer, payer.pubkey, authority)]
     if plan.get("extend") and plan["extend"]["mode"] == "proposal":
-        current = read_program(rpc, plan["program"])
         extend = extension_plan(rpc, current, plan["so_bytes"], checked=True)
         if not extend or (extend["bytes"], extend["steps"]) != (plan["extend"]["bytes"], plan["extend"]["steps"]):
             raise Failure(f"the program data changed since the plan: it now needs extension {extend}, the plan and "
@@ -1801,9 +1840,16 @@ def cmd_sweep(args):
     payer = Keypair.load(args.keypair)
     balance = rpc.balance(payer.pubkey)
     open_buffers = find_buffers(rpc, payer.pubkey)
-    # while a buffer is still open, keep the fees of the Program buffer close run that closes it
+    unknown = False
+    if args.program:
+        try:
+            open_buffers += find_anchor_idl_buffers(rpc, payer.pubkey, args.program)
+        except Failure as e:
+            log(f"cannot list the Anchor IDL buffers of {args.program}, so one may be open: {e}")
+            unknown = True
+    # while a buffer is (or may be) still open, keep the fees of the Program buffer close run that closes it
     # an account left with lamports must stay rent exempt
-    reserve = rpc.rent(0) + CLOSE_FEE_RESERVE if open_buffers else 0
+    reserve = rpc.rent(0) + CLOSE_FEE_RESERVE if open_buffers or unknown else 0
     if reserve:
         log(f"{len(open_buffers)} buffer(s) still open; keeping {sol(reserve)} SOL for Program buffer close")
     amount = balance - LAMPORTS_PER_SIGNATURE - reserve
@@ -1895,6 +1941,12 @@ def manifest(governance: str, name: str, description: str, transactions: list[li
             lines.append(f"          # {ix.label}")
             lines.append(f"          - {yaml_quote(encode_instruction_data(ix))}")
     return "\n".join(lines) + "\n"
+
+
+# a multi-step resize leaves the IDL account empty from the first transaction until the content is set
+IDL_ABORT_ONLY_UNEXECUTED = ("Only for an IDL proposal none of whose transactions executed: after a partial execution, "
+                             "execute (or re-propose) its remaining transactions; the IDL buffer still belongs to the "
+                             "treasury.")
 
 
 def anchor_idl_transactions(plan: dict, idl_buffer: str, refund_to: str) -> tuple[list[list[Ix]], list[list[Ix]]]:
@@ -2016,7 +2068,7 @@ def cmd_proposal(args):
         (out / "idl-proposal.yaml").write_text(manifest(governance, name, description, groups))
         (out / "idl-abort.yaml").write_text(manifest(governance, f"Close the {settings['library-name']} IDL buffers "
                                                      f"of {short}", f"Returns the rent of the IDL buffers proposed by "
-                                                     f"{args.run_url}", abort))
+                                                     f"{args.run_url}. {IDL_ABORT_ONLY_UNEXECUTED}", abort))
         write_json(str(out / "idl-payloads.json"), {"idl": payloads_of(groups), "abort": payloads_of(abort)})
         written += ["idl-proposal.yaml", "idl-abort.yaml", "idl-payloads.json"]
     log(f"wrote {out}/{', '.join(written)}")
@@ -2124,7 +2176,8 @@ def pinned_script_line() -> str:
 
 def proposal_section(payloads: dict, gov: dict, refund_to: str, review: bool, program: str = "",
                      uploader: str = "", title: str = "Proposal", manifest_name: str = "proposal.yaml",
-                     abort_name: str = "abort.yaml", key: str = "upgrade", note: str = "") -> list[str]:
+                     abort_name: str = "abort.yaml", key: str = "upgrade", note: str = "",
+                     abort_note: str = "") -> list[str]:
     artifact = "program-buffer-review" if review else "program-buffer-proposal"
     lines = [
         f"## {title}" + (" (create it only after the handoff)" if review else ""),
@@ -2152,7 +2205,8 @@ def proposal_section(payloads: dict, gov: dict, refund_to: str, review: bool, pr
     lines += [
         "### If the vote fails",
         "",
-        f"`{abort_name}` (same artifact) closes the buffers; rent to `" + refund_to + "`:",
+        f"`{abort_name}` (same artifact) closes the buffers; rent to `" + refund_to + "`" + (
+            f". {abort_note}" if abort_note else ":"),
         "",
     ]
     for group in payloads["abort"]:
@@ -2169,7 +2223,7 @@ def proposal_section(payloads: dict, gov: dict, refund_to: str, review: bool, pr
         "```bash",
         pinned_script_line(),
         f"python3 -I program_buffer.py check-proposal --proposal <PROPOSAL> --governance {gov.get('governance', '')} "
-        + txs,
+        + (f"--governance-program {gov['governance_program']} " if gov.get("governance_program") else "") + txs,
         "```",
         "",
         f"After the vote: *Execute* transactions 1 to {len(payloads[key])} in order.",
@@ -2378,7 +2432,7 @@ def cmd_report(args):
                                       review=review, title="IDL proposal", manifest_name="idl-proposal.yaml",
                                       abort_name="idl-abort.yaml", key="idl",
                                       note="Execute it after the upgrade: it writes the new IDL to the Anchor IDL "
-                                           "account. ")
+                                           "account. ", abort_note=IDL_ABORT_ONLY_UNEXECUTED)
     if action and action[0].startswith("## "):
         action += ["## Build", ""]
     lines[top:top] = action
@@ -2610,6 +2664,7 @@ def main(argv=None):
 
     c = command("sweep", cmd_sweep, rpc=True, keypair=True)
     c.add_argument("--refund-to", required=True)
+    c.add_argument("--program", default="", help="also count its Anchor IDL buffers as open")
 
     c = command("proposal", cmd_proposal)
     c.add_argument("--plan", required=True)
