@@ -472,9 +472,21 @@ jobs:
           set -euo pipefail
           solana-keygen new --no-bip39-passphrase --silent --force -o "$RUNNER_TEMP/buffer.json"
           echo "buffer=$(solana-keygen pubkey "$RUNNER_TEMP/buffer.json")" >> "$GITHUB_OUTPUT"
-          solana program write-buffer pb/program.so --buffer "$RUNNER_TEMP/buffer.json" \
-            -u "$RPC_URL" -k "$RUNNER_TEMP/proposer.json" \
-            --use-rpc --with-compute-unit-price "$CU_PRICE" --max-sign-attempts 50
+          # A retry with the same buffer keypair resumes: the CLI writes only the chunks that differ and pays no
+          # rent again. It covers RPC hiccups such as a load-balanced node answering getFeeForMessage with null
+          # for a fresh blockhash, which the CLI reports as "Invalid blockhash" before sending anything.
+          for attempt in 1 2 3; do
+            if solana program write-buffer pb/program.so --buffer "$RUNNER_TEMP/buffer.json" \
+              -u "$RPC_URL" -k "$RUNNER_TEMP/proposer.json" \
+              --use-rpc --with-compute-unit-price "$CU_PRICE" --max-sign-attempts 50; then
+              exit 0
+            fi
+            if [[ $attempt -eq 3 ]]; then
+              exit 1
+            fi
+            echo "::warning::solana program write-buffer failed (attempt $attempt of 3); retrying in 15 s with the same buffer"
+            sleep 15
+          done
 
       - name: Verify the program buffer
         shell: bash
