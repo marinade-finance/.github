@@ -66,6 +66,11 @@ BPF_WRITE_CHUNK = 1000
 LAMPORTS_PER_SIGNATURE = 5000
 COMPUTE_UNIT_LIMIT = 200_000
 FEE_MARGIN_LAMPORTS = 10_000_000
+# `solana program write-buffer` refuses to start unless the payer holds the buffer rent plus the fee of every
+# message priced at the maximum compute unit limit (it sets the real limit later, by simulation), with at most
+# about 960 bytes per message
+CLI_CHECK_CU_LIMIT = 1_400_000
+CLI_CHECK_WRITE_CHUNK = 900
 LAMPORTS_PER_SOL = 1_000_000_000
 
 
@@ -1186,8 +1191,15 @@ def cmd_plan(args):
             txs += 3 + -(-len(packed) // PM_WRITE_CHUNK)
     txs += 1  # handoff
     costs["fees_estimate"] = txs * per_tx + FEE_MARGIN_LAMPORTS
+    cli_messages = 1 + -(-len(code) // CLI_CHECK_WRITE_CHUNK)
+    cli_check = costs["program_buffer_rent"] + cli_messages * (
+        LAMPORTS_PER_SIGNATURE + args.compute_unit_price * CLI_CHECK_CU_LIMIT // 1_000_000)
+    if cli_check > sum(costs.values()):
+        # held, not spent: the sweep returns it
+        costs["solana_cli_balance_check"] = cli_check - sum(costs.values())
     required = sum(costs.values())
-    refundable = costs["program_buffer_rent"] + costs.get("idl_buffer_rent", 0)
+    refundable = (costs["program_buffer_rent"] + costs.get("idl_buffer_rent", 0)
+                  + costs.get("solana_cli_balance_check", 0))
     plan = {
         "program": onchain["program"],
         "built_hash": built_hash,
