@@ -33,8 +33,9 @@ on:
         type: string
       executor:
         description: >-
-          With multisig: the public key that co-signs the upgrade. It is a signer of the multisig's Upgrade
-          instruction, so the upgrade executes only in a transaction it signs. Required with multisig unless dry-run.
+          With multisig: the public key that co-signs every multisig transaction. It is a signer of each instruction
+          of multisig.json, the abort's too, so none executes without its signature. Required with multisig unless
+          dry-run.
         required: false
         default: ""
         type: string
@@ -214,7 +215,7 @@ jobs:
             echo "::error::executor is required with multisig unless dry-run"; exit 1
           fi
           if [[ -n "$EXECUTOR" && "$EXECUTOR" == "$PROPOSER" ]]; then
-            echo "::error::executor must not be the proposer: the run's hot key would co-sign the upgrade"; exit 1
+            echo "::error::executor must not be the proposer: the run's hot key would co-sign the multisig transactions"; exit 1
           fi
           for name in PROPOSER REFUND_TO; do
             value="${!name}"

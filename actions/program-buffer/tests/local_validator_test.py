@@ -491,8 +491,9 @@ def multisig_scenarios(args, work: Path, rpc: pb.Rpc, keys: dict[str, pb.Keypair
     assert (artifact["multisig"], artifact["signer"], artifact["threshold"], artifact["executor"]) == (
         multisig.address, multisig.signer, 2, executor.pubkey), artifact
     upgrade = artifact["transactions"][-1]
-    assert upgrade["accounts"][-1] == {"pubkey": executor.pubkey, "is_signer": True, "is_writable": False}
-    multisig.run(artifact["transactions"][:-1])
+    bound = {"pubkey": executor.pubkey, "is_signer": True, "is_writable": False}
+    assert all(e["accounts"][-1] == bound for e in artifact["transactions"] + artifact["abort"]), "E binds every entry"
+    multisig.run(artifact["transactions"][:-1], (executor,))
     tx = multisig.propose(upgrade)
     multisig.approve(tx)
     multisig_json = str(Path(result["out_dir"]) / "multisig.json")
@@ -516,21 +517,24 @@ def multisig_scenarios(args, work: Path, rpc: pb.Rpc, keys: dict[str, pb.Keypair
     assert pb.read_program(rpc, n.program)["hash"] == before["hash"]
     multisig.execute(tx, upgrade, (executor,))
     n.check_upgraded(grown, result, None)
-    # the review gives the owners' commands of the repository's multisig tool, the upgrade executed by E
+    # the review gives the owners' commands of the repository's multisig tool, every entry executed by E
     review = Path(work / "n1-review.md").read_text()
     art = "--artifact multisig.json"
-    for line in (f"git checkout {'0' * 40}", "cd scripts/multisig && pnpm install --frozen-lockfile",
+    for line in (f"git checkout {'0' * 40}", "cd -- scripts/multisig && pnpm install --frozen-lockfile",
                  "Put `multisig.json` of the `program-buffer-proposal` artifact in that directory.",
                  f"pnpm multisig propose {art} --keypair usb://ledger",
                  f"pnpm multisig check {art} --transaction <UPGRADE TRANSACTION>",
                  f"pnpm multisig approve {art} --transaction <UPGRADE TRANSACTION> --keypair usb://ledger",
                  (f"pnpm multisig execute {art} --transaction <UPGRADE TRANSACTION> --signer <EXECUTOR KEYPAIR or "
                   "usb://ledger>"),
-                 f"The upgrade needs the executor `{executor.pubkey}`, which signs and pays:",
+                 f"Each needs the executor `{executor.pubkey}`, which signs and pays:",
                  f"pnpm multisig propose --abort {art} --keypair usb://ledger",
-                 f"pnpm multisig execute {art} --transaction <CLOSE-BUFFER TRANSACTION> --fee-payer usb://ledger",
+                 (f"pnpm multisig execute {art} --transaction <CLOSE-BUFFER TRANSACTION> --signer <EXECUTOR KEYPAIR or "
+                  "usb://ledger>"),
+                 f"The executor `{executor.pubkey}` co-signs every transaction, the abort's too",
                  "python3 -I program_buffer.py check-multisig --transaction <UPGRADE TRANSACTION>"):
         assert line in review, f"the review lacks: {line}"
+    assert "--fee-payer" not in review, "no entry executes without the executor"
     print(f"[{label}] n1: multisig upgrade with {len(extensions)} extension(s), executor required")
 
     # n2: the IDL account holds more lamports than its rent and grows in one step; the verified-build
@@ -545,7 +549,18 @@ def multisig_scenarios(args, work: Path, rpc: pb.Rpc, keys: dict[str, pb.Keypair
     record = result["plan"]["costs"]["verified_build_record_rent"]
     assert rpc.balance(multisig.signer) == record, "the handoff funds the record's rent"
     multisig.run(result["multisig"]["transactions"][:1], (executor,))
-    multisig.run(result["multisig"]["transactions"][1:])
+    # the record, too, executes only with the executor's signature
+    record_entry = result["multisig"]["transactions"][1]
+    assert record_entry["accounts"][-1] == bound, record_entry["accounts"]
+    tx = multisig.propose(record_entry)
+    multisig.approve(tx)
+    try:
+        multisig.execute(tx, record_entry)
+        raise AssertionError("the verified-build record executed without the executor")
+    except pb.Failure as e:
+        print(f"verified-build without the executor refused as expected: {str(e).splitlines()[0][:100]}")
+    assert rpc.account(pb.otter_verify_address(n.program, multisig.signer)) is None
+    multisig.execute(tx, record_entry, (executor,))
     groups = result["idl_payloads"]["idl"]
     assert len(groups) == 2, [len(g) for g in groups]
     governance.execute(groups)
@@ -554,8 +569,8 @@ def multisig_scenarios(args, work: Path, rpc: pb.Rpc, keys: dict[str, pb.Keypair
     vb = rpc.account(pb.otter_verify_address(n.program, multisig.signer))
     assert vb and vb["owner"] == pb.OTTER_VERIFY and rpc.balance(multisig.signer) == 0, "the signer paid the record"
     review = Path(work / "n2-review.md").read_text()
-    assert ("pnpm multisig execute --artifact multisig.json --transaction <VERIFIED-BUILD TRANSACTION> --fee-payer "
-            "usb://ledger") in review, "the record is executed with a fee payer, without the executor"
+    assert ("pnpm multisig execute --artifact multisig.json --transaction <VERIFIED-BUILD TRANSACTION> --signer "
+            "<EXECUTOR KEYPAIR or usb://ledger>") in review, "the record is executed by the executor"
     print(f"[{label}] n2: IDL resized {resize['from']} -> {resize['to']}, verified-build record {pb.sol(record)} SOL")
 
     # n3: a large IDL grows in two steps, the account reading empty between them. The IDL proposal runs on the
@@ -578,7 +593,7 @@ def multisig_scenarios(args, work: Path, rpc: pb.Rpc, keys: dict[str, pb.Keypair
     treasury = rpc.balance(governance.treasury)
     assert treasury == 0 or treasury >= rpc.rent(0), f"the IDL authority keeps {treasury}, below rent exemption"
     before = rpc.balance(refund)
-    multisig.run(result["multisig"]["abort"])
+    multisig.run(result["multisig"]["abort"], (executor,))
     assert rpc.account(result["program_buffer"]) is None
     assert rpc.balance(refund) - before == result["plan"]["costs"]["program_buffer_rent"]
     assert pb.read_program(rpc, n.program)["hash"] == pb.executable_hash(Path(old_so).read_bytes())
@@ -682,7 +697,8 @@ def multisig_scenarios(args, work: Path, rpc: pb.Rpc, keys: dict[str, pb.Keypair
     except pb.Failure as e:
         assert f"changed to {refund} during the handoff: the buffer {held} is now held by {multisig.signer}" in str(e)
         print(f"handoff during an authority move refused, as expected: {str(e)[:120]}")
-    multisig.run([pb.multisig_entry("close-buffer", pb.ix_bpf_close_buffer(held, refund, multisig.signer))])
+    close = pb.executor_bound(pb.ix_bpf_close_buffer(held, refund, multisig.signer), executor.pubkey)
+    multisig.run([pb.multisig_entry("close-buffer", close)], (executor,))
     assert rpc.account(held) is None and not pb.find_buffers(rpc, proposer)
 
     # a run that fails after writing the Anchor IDL buffers: close-buffers --program closes them; until then

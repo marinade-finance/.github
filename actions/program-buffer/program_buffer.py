@@ -1098,10 +1098,14 @@ def cmd_settings(args):
         raise Failure("close-anchor-idl would close the Anchor IDL account that idl-account = anchor publishes to")
     if resolved["idl-rust-toolchain"] and not re.fullmatch(r"[A-Za-z0-9._-]+", resolved["idl-rust-toolchain"]):
         raise Failure(f"idl-rust-toolchain {resolved['idl-rust-toolchain']!r} is not a rustup toolchain name")
-    tool = resolved["multisig-tool"].strip().strip("/")
+    tool = resolved["multisig-tool"].strip()
+    if tool.startswith("/"):
+        raise Failure(f"multisig-tool {tool!r} is absolute; give a path relative to the repository root")
+    tool = tool.rstrip("/")
     if tool:
-        # the review prints `cd <tool>` and the owners run it there
-        if not re.fullmatch(r"[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)*", tool) or ".." in tool.split("/"):
+        # the review prints `cd -- <tool>` and the owners run it there; no component may read as an option
+        if not re.fullmatch(r"[A-Za-z0-9._][A-Za-z0-9._-]*(/[A-Za-z0-9._][A-Za-z0-9._-]*)*", tool) \
+                or ".." in tool.split("/"):
             raise Failure(f"multisig-tool {resolved['multisig-tool']!r} is not a path relative to the repository root")
         if not args.multisig:
             raise Failure("multisig-tool is set, but the caller names no multisig: the owners' tool is for a multisig "
@@ -2370,29 +2374,39 @@ def multisig_entry_ix(entry: dict) -> Ix:
               base64.b64decode(entry["data"]), entry.get("label", ""))
 
 
+def executor_bound(ix: Ix, executor: str) -> Ix:
+    """`ix` with the executor E appended as a read-only signer. The inner programs leave it unread: the loader's
+    Upgrade, Close of a buffer and ExtendProgramChecked without a payer read only their leading accounts, and
+    otter-verify, an Anchor program, keeps it among the remaining accounts. The multisig program passes the stored
+    signer flags on, so the multisig transaction executes only in a transaction E signs."""
+    return Ix(ix.program, (*ix.accounts, signer(executor)), ix.data, f"{ix.label}; executor {executor} co-signs")
+
+
 def multisig_artifact(plan: dict, onchain: dict, program_buffer: str, refund_to: str, executor: str,
                       verified_build: Ix | None) -> dict:
     """multisig.json: one instruction per multisig transaction, in execution order, as the repository's multisig
-    tool proposes them. The executor E is a signer of the Upgrade, which the loader ignores: the multisig program
-    passes the stored signer flags on, so the upgrade executes only in a transaction E signs."""
+    tool proposes them. Every entry, the abort's too, is bound to the executor E: once the owners approve, nothing
+    in it executes without E's signature."""
     ms = onchain["multisig"]
     program, authority = onchain["program"], onchain["signer"]
     if not is_pubkey(executor) or executor in (authority, ms["multisig"]):
         raise Failure(f"executor {executor!r} must be a public key other than the multisig and its signer")
+
+    def entry(name: str, ix: Ix) -> dict:
+        return multisig_entry(name, executor_bound(ix, executor))
+
     transactions = []
     extend = plan.get("extend")
     if extend and extend["mode"] == "proposal":
-        transactions += [multisig_entry(f"extend-{i}", ix_bpf_extend_checked(program, authority, n))
+        transactions += [entry(f"extend-{i}", ix_bpf_extend_checked(program, authority, n))
                          for i, n in enumerate(extend["steps"], 1)]
-    upgrade = ix_bpf_upgrade(program, program_buffer, refund_to, authority)
-    transactions.append(multisig_entry("upgrade", Ix(upgrade.program, (*upgrade.accounts, signer(executor)),
-                                                     upgrade.data, f"{upgrade.label}; executor {executor} co-signs")))
+    transactions.append(entry("upgrade", ix_bpf_upgrade(program, program_buffer, refund_to, authority)))
     if verified_build:
-        transactions.append(multisig_entry("verified-build", verified_build))
+        transactions.append(entry("verified-build", verified_build))
     return {"multisig": ms["multisig"], "multisig_program": ms["program"], "signer": authority,
             "threshold": ms["threshold"], "owner_set_seqno": ms["owner_set_seqno"], "executor": executor,
             "transactions": transactions,
-            "abort": [multisig_entry("close-buffer", ix_bpf_close_buffer(program_buffer, refund_to, authority))]}
+            "abort": [entry("close-buffer", ix_bpf_close_buffer(program_buffer, refund_to, authority))]}
 
 
 def payloads_of(groups: list[list[Ix]]) -> list[list[dict]]:
@@ -2656,7 +2670,7 @@ def multisig_tool_lines(artifact: dict, tool: str, repository: str, commit: str)
         "```bash",
         f"git clone https://github.com/{repository} && cd {shlex.quote(repository.split('/')[-1])}",
         f"git checkout {commit}",
-        f"cd {shlex.quote(tool)} && pnpm install --frozen-lockfile",
+        f"cd -- {shlex.quote(tool)} && pnpm install --frozen-lockfile",
         "```",
         "",
         "Put `multisig.json` of the `program-buffer-proposal` artifact in that directory.",
@@ -2676,7 +2690,7 @@ def multisig_tool_lines(artifact: dict, tool: str, repository: str, commit: str)
     for entry in artifact["transactions"]:
         tx = f"--transaction <{entry['name'].upper()} TRANSACTION>"
         lines += [f"{pnpm} check {art} {tx}", f"{pnpm} approve {art} {tx} --keypair usb://ledger"]
-    lines += ["```", "", (f"Once approved, execute them in this order. The upgrade needs the executor "
+    lines += ["```", "", (f"Once approved, execute them in this order. Each needs the executor "
                           f"`{artifact['executor']}`, which signs and pays:"), "", "```bash"]
 
     def execute(entry: dict) -> str:
@@ -2713,9 +2727,11 @@ def multisig_section(artifact: dict, refund_to: str, review: bool, program: str,
         "using a Ledger. The owners check and approve each one (below), then execute them in the same order.",
         "",
         *([] if not tool else [f"The tool is `{tool}`: its commands are under Owners, below.", ""]),
-        f"The executor `{executor}` co-signs the upgrade: it is a signer of the `upgrade` instruction, which the "
-        "loader ignores, and the multisig program passes the stored signer flags on, so the upgrade executes only "
-        "in a transaction the executor signs.",
+        f"The executor `{executor}` co-signs every transaction, the abort's too: it is the last account of each "
+        "instruction, a signer the inner program leaves unread, and the multisig program passes the stored signer "
+        "flags on, so once approved, none executes without the executor's signature. Keep the executor's key until "
+        "the upgrade executes or the abort does: without it, the buffer can only be closed by a new multisig "
+        "transaction proposed outside this artifact.",
         "",
     ]
     for i, entry in enumerate(artifact["transactions"], 1):
@@ -2807,7 +2823,8 @@ def cmd_report(args):
     if multisig:
         lines += ["", f"Upgrade authority `{authority}`, the signer of multisig `{multisig['multisig']}` "
                   f"({multisig['threshold']} of {len(multisig['owners'])} owners)"
-                  + (f"; executor `{args.executor}` co-signs the upgrade" if args.executor else "") + ".", ""]
+                  + (f"; executor `{args.executor}` co-signs every multisig transaction" if args.executor else "")
+                  + ".", ""]
     else:
         lines += ["", f"Upgrade authority `{authority}`"
                   + (f" (treasury of governance `{gov['governance']}`)" if gov else "") + ".", ""]
@@ -3141,7 +3158,7 @@ def main(argv=None):
     c.add_argument("--out-dir", required=True)
     c.add_argument("--verified-build", action="store_true",
                    help="add the explorer's verified-build record, signed by the upgrade authority")
-    c.add_argument("--executor", default="", help="with a multisig: the key that co-signs the upgrade")
+    c.add_argument("--executor", default="", help="with a multisig: the key that co-signs every multisig transaction")
 
     c = command("report", cmd_report)
     c.add_argument("--stage", choices=("build", "review", "proposal"), required=True)
