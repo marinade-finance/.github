@@ -4,7 +4,9 @@ description: >-
   Called with `uses: $/actions/program-buffer`, so the script is the one of the workflow's own commit.
 inputs:
   signing:
-    description: Install python3-cryptography (apt, Debian-based container) for the commands that sign.
+    description: >-
+      Install python3-cryptography (apt: Debian-based container, or the Ubuntu runner through sudo) for the
+      commands that sign.
     required: false
     default: "false"
 outputs:
@@ -27,5 +29,6 @@ runs:
       run: |
         set -euo pipefail
         export DEBIAN_FRONTEND=noninteractive
-        apt-get update -qq
-        apt-get install -y -qq --no-install-recommends python3-cryptography > /dev/null
+        sudo=(); if [[ "$(id -u)" != 0 ]]; then sudo=(sudo -E); fi
+        "${sudo[@]}" apt-get update -qq
+        "${sudo[@]}" apt-get install -y -qq --no-install-recommends python3-cryptography > /dev/null

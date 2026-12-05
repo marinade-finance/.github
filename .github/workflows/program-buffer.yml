@@ -406,7 +406,8 @@ jobs:
       DRY_RUN: ${{ inputs.dry-run }}
       RPC_URL: ${{ inputs.rpc-url }}
       CU_PRICE: ${{ inputs.compute-unit-price }}
-      # with idl-account anchor and a changed IDL, the plan runs the build on a local validator from this image
+      # with idl-account anchor and a changed IDL, the plan executes the IDL proposal and its abort against the
+      # build on local validators from this image
       CLI_IMAGE: ${{ inputs.cli-image }}
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -419,8 +420,19 @@ jobs:
           name: program-buffer-idl
           path: pb
 
+      # with idl-account anchor the plan executes the IDL proposal on a local validator, signing with local keys
+      - name: Whether the plan signs
+        id: signing
+        shell: bash
+        run: |
+          set -euo pipefail
+          account=$(python3 -I -c 'import json; print(json.load(open("pb/settings.json")).get("idl-account", ""))')
+          echo "signing=$([[ "$account" == anchor ]] && echo true || echo false)" >> "$GITHUB_OUTPUT"
+
       - id: tools
         uses: $/actions/program-buffer
+        with:
+          signing: ${{ steps.signing.outputs.signing }}
 
       - name: Build and IDL are of one commit
         shell: bash

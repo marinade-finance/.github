@@ -685,21 +685,26 @@ def send_and_confirm(rpc: Rpc, payer: Keypair, ixs: list[Ix], extra_signers: tup
     instruction_retried = False
 
     def settled(statuses: list) -> str | None:
-        """The signature that confirmed, None while none has; raises for one that failed."""
+        """The signature that confirmed, None while none has; raises for one that failed once confirmed. An
+        error seen only at processed can vanish with its fork, and the transaction then still land."""
         failed = None
         for sig, status in zip(sent, statuses, strict=True):
-            if status is None:
+            if status is None or status.get("confirmationStatus") not in ("confirmed", "finalized"):
                 continue
             if status.get("err"):
                 failed = failed or (sig, status["err"])
-            elif status.get("confirmationStatus") in ("confirmed", "finalized"):
-                log(f"{label}: confirmed {sig}")
-                if status.get("slot"):
-                    rpc.saw_slot(status["slot"])
-                return sig
+                continue
+            log(f"{label}: confirmed {sig}")
+            if status.get("slot"):
+                rpc.saw_slot(status["slot"])
+            return sig
         if failed:
             raise Failure(f"{label}: transaction {failed[0]} failed: {failed[1]}")
         return None
+
+    def in_flight(statuses: list) -> bool:
+        """Whether one landed without an error and may still confirm."""
+        return any(status is not None and not status.get("err") for status in statuses)
 
     for attempt in range(attempts):
         latest = rpc.call("getLatestBlockhash", [{"commitment": "confirmed"}])["value"]
@@ -758,8 +763,8 @@ def send_and_confirm(rpc: Rpc, payer: Keypair, ixs: list[Ix], extra_signers: tup
                 done = settled(again)
                 if done:
                     return done
-                if any(status is not None for status in again):
-                    continue  # landed and not yet confirmed: poll on
+                if in_flight(again):
+                    continue  # landed and not yet confirmed: poll on; an error at processed counts as not landed
                 if not resend:
                     # getSignatureStatuses takes no minContextSlot, so a lagging node may still hide it
                     rpc.saw_slot(seen_slot)
@@ -1480,19 +1485,28 @@ def anchor_idl_probes(program: str, idl_account: str) -> dict[str, tuple[Ix, int
     }
 
 
-def undispatched_anchor_idl_handlers(rpc: Rpc, program: str, idl_account: str, payer: str,
-                                     handlers: tuple[str, ...]) -> list[str]:
-    """The handlers a simulation shows the program does not run. `payer` pays the simulated fee, so it must
-    hold more than its rent-exempt minimum; nothing is signed or sent."""
+def anchor_idl_probe_errors(rpc: Rpc, program: str, idl_account: str, payer: str,
+                            handlers: tuple[str, ...]) -> dict[str, object]:
+    """Per handler, the error its probe simulates to. `payer` pays the simulated fee, so it must hold more
+    than its rent-exempt minimum; nothing is signed or sent."""
     probes = anchor_idl_probes(program, idl_account)
-    missing = []
+    errors = {}
     for name in handlers:
-        ix, expected = probes[name]
-        message, signers = compile_message(payer, [ix], SYSTEM_PROGRAM)
+        message, signers = compile_message(payer, [probes[name][0]], SYSTEM_PROGRAM)
         tx = _compact_u16(len(signers)) + bytes(64 * len(signers)) + message
         result = rpc.call("simulateTransaction", [base64.b64encode(tx).decode(), {
             "encoding": "base64", "sigVerify": False, "replaceRecentBlockhash": True, "commitment": "confirmed"}])
-        err = result["value"]["err"]
+        errors[name] = result["value"]["err"]
+    return errors
+
+
+def undispatched_anchor_idl_handlers(rpc: Rpc, program: str, idl_account: str, payer: str,
+                                     handlers: tuple[str, ...]) -> list[str]:
+    """The handlers a simulation shows the program does not run."""
+    probes = anchor_idl_probes(program, idl_account)
+    missing = []
+    for name, err in anchor_idl_probe_errors(rpc, program, idl_account, payer, handlers).items():
+        expected = probes[name][1]
         if err != {"InstructionError": [0, {"Custom": expected}]}:
             log(f"{name} simulated on {program}: {json.dumps(err)}, expected custom error {expected}")
             missing.append(name)
@@ -1552,33 +1566,125 @@ class LocalValidator:
         shutil.rmtree(self.dir, ignore_errors=True)
 
 
-def local_undispatched(image: str, program: str, code: bytes, idl_address: str, idl_account: dict | None,
-                       handlers: tuple[str, ...]) -> list[str]:
-    """undispatched_anchor_idl_handlers for `code` at `program` on a local validator, with a funded payer."""
+def funded_payer(local: Rpc, sol_amount: int = 100) -> Keypair:
+    """A key the local validator's faucet funds."""
+    payer = Keypair.generate()
+    sig = local.call("requestAirdrop", [payer.pubkey, sol_amount * LAMPORTS_PER_SOL])
+    for _ in range(60):
+        status = local.call("getSignatureStatuses", [[sig]])["value"][0]
+        if status and status.get("confirmationStatus") in ("confirmed", "finalized"):
+            local.saw_slot(status["slot"])
+            return payer
+        time.sleep(0.5)
+    raise Failure("the local validator did not confirm the airdrop to its fee payer")
+
+
+def local_probe_errors(image: str, program: str, code: bytes, idl_address: str, idl_account: dict | None,
+                       handlers: tuple[str, ...]) -> dict[str, object]:
+    """anchor_idl_probe_errors for `code` at `program` on a local validator."""
     with LocalValidator(image, {program: code}, {idl_address: idl_account} if idl_account else {}) as local:
-        payer = b58encode(os.urandom(32))
-        sig = local.call("requestAirdrop", [payer, LAMPORTS_PER_SOL])
-        for _ in range(60):
-            status = local.call("getSignatureStatuses", [[sig]])["value"][0]
-            if status and status.get("confirmationStatus") in ("confirmed", "finalized"):
-                break
-            time.sleep(0.5)
-        else:
-            raise Failure("the local validator did not confirm the probes' fee payer airdrop")
-        return undispatched_anchor_idl_handlers(local, program, idl_address, payer, handlers)
+        return anchor_idl_probe_errors(local, program, idl_address, funded_payer(local).pubkey, handlers)
 
 
-def check_anchor_idl_handlers(rpc: Rpc, onchain: dict, built: bytes, payers: list[str], image: str) -> dict:
+def missing_handlers(errors: dict[str, object], program: str, idl_address: str) -> list[str]:
+    probes = anchor_idl_probes(program, idl_address)
+    return [name for name, err in errors.items() if err != {"InstructionError": [0, {"Custom": probes[name][1]}]}]
+
+
+def rehearse_anchor_idl(rpc: Rpc, onchain: dict, idl: dict, built: bytes, packed: bytes, image: str,
+                        refund_to: str, abort: bool) -> str:
+    """Runs the IDL proposal (or, with `abort`, idl-abort) against the build on a local validator, as the run
+    will: the IDL buffers written by the write job's code, handed over and prefunded by the handoff's, then the
+    exact instructions of the manifest, in its transactions.
+
+    Two substitutions: the IDL account is mainnet's, with its authority replaced by a local key K, which signs
+    the manifest's instructions directly where the governance would sign them through CPI; and the local
+    validator charges its own rent (solana-test-validator keeps the genesis rent), so the IDL account's and the
+    authority's lamports are scaled by the ratio of the two rents. Rent is linear in the size, so the resize the
+    plan computed from mainnet holds there unchanged, which is checked first."""
+    program, address = onchain["program"], idl["address"]
+    mainnet_idl = rpc.account(address)
+    if mainnet_idl is None or mainnet_idl["owner"] != program:
+        raise Failure(f"the Anchor IDL account {address} is gone")
+    k = Keypair.generate()
+    data = bytearray(mainnet_idl["data"])
+    data[8:40] = pubkey_bytes(k.pubkey)
+    refund = refund_to or b58encode(os.urandom(32))
+    with LocalValidator(image, {program: built}, {address: {**mainnet_idl, "data": bytes(data)}}) as local:
+        payer = funded_payer(local)
+        if not abort:
+            missing = missing_handlers(anchor_idl_probe_errors(local, program, address, payer.pubkey,
+                                                               ANCHOR_IDL_HANDLERS_AFTER), program, address)
+            if missing:
+                raise Failure(f"idl-account = anchor: the build does not run Anchor's IDL instructions {missing} "
+                              f"(simulated on a local validator), which the IDL proposal and its abort run after the "
+                              "upgrade (Anchor 1.0 removed them; a no-idl build has none)")
+        mainnet_rate, local_rate = rpc.rent(1) - rpc.rent(0), local.rent(1) - local.rent(0)
+        if local_rate < mainnet_rate:
+            raise Failure(f"the local validator's rent ({local_rate} lamports per byte) is below mainnet's "
+                          f"({mainnet_rate}): its accounts cannot be scaled to it")
+
+        def scale(mainnet_lamports: int) -> int:
+            return -(-mainnet_lamports * local_rate // mainnet_rate)
+
+        def shape(r: dict | None) -> dict | None:
+            return r and {key: r[key] for key in ("from", "to", "steps")}
+
+        lamports = scale(mainnet_idl["lamports"])
+        setup = []
+        if lamports > mainnet_idl["lamports"]:
+            setup.append(ix_transfer(payer.pubkey, address, lamports - mainnet_idl["lamports"]))
+        if (authority_balance := rpc.balance(idl["authority"])) > 0:
+            setup.append(ix_transfer(payer.pubkey, k.pubkey, scale(authority_balance)))
+        if setup:
+            send_and_confirm(local, payer, setup, label="scale the IDL account and its authority to the local rent")
+        entry = parse_anchor_idl(local.account(address), address)
+        resize = anchor_idl_resize(local, entry["size"], lamports, ANCHOR_IDL_HEADER + len(packed))
+        if shape(resize) != shape(idl.get("resize")):
+            raise Failure(f"the IDL account's resize differs on a local validator: {resize}, the plan's is "
+                          f"{idl.get('resize')}")
+        local_plan = {"program": program, "idl": {**idl, "authority": k.pubkey, "resize": resize}}
+        buffer, empty = write_anchor_idl_buffers(local, payer, Keypair.generate(), program, packed, resize, 0)
+        send_and_confirm(local, payer, anchor_idl_handoff(local, payer.pubkey, local_plan, buffer),
+                         label="hand the IDL buffers to K")
+        before = local.account(address)
+        held = sum(local.account(b)["lamports"] for b in (buffer, empty) if b)
+        refund_before = local.balance(refund)
+        proposal, aborting = anchor_idl_transactions(local_plan, buffer, refund)
+        for i, group in enumerate(aborting if abort else proposal, 1):
+            send_and_confirm(local, payer, group, (k,), label=f"{'idl-abort' if abort else 'IDL proposal'} "
+                                                              f"transaction {i}, signed by K")
+        after = local.account(address)
+        problems = []
+        if any(local.account(b) is not None for b in (buffer, empty) if b):
+            problems.append("an IDL buffer is still open")
+        if local.balance(refund) - refund_before != held:
+            problems.append(f"refund-to received {local.balance(refund) - refund_before}, the buffers held {held}")
+        if abort and (after["data"], after["lamports"]) != (before["data"], before["lamports"]):
+            problems.append("the IDL account changed")
+        if not abort:
+            now = parse_anchor_idl(after, address)
+            if now["data"] != packed or now["authority"] != k.pubkey:
+                problems.append(f"the IDL account holds {now['data_length']} bytes for {now['authority']}, not the "
+                                "build's IDL for K")
+        if problems:
+            raise Failure(f"idl-account = anchor: {'idl-abort' if abort else 'the IDL proposal'} executed on a local "
+                          f"validator, but {'; '.join(problems)}")
+        log(f"{'idl-abort' if abort else 'the IDL proposal'}: executed on a local validator")
+    return (f"{'idl-abort' if abort else 'IDL proposal'} executed on a local validator ({image}): signed by a local "
+            "authority instead of the governance, at the local rent")
+
+
+def check_anchor_idl(rpc: Rpc, onchain: dict, idl: dict, built: bytes, packed: bytes, payers: list[str],
+                     image: str, refund_to: str) -> dict:
     """The deployed program must run the write job's and the cleanup's IDL instructions: simulated on chain
     when an account can pay the simulation's fee, else on a local validator loaded with its code. The build,
-    deployed by the time the IDL proposal executes, must run the proposal's and its abort's: simulated on a
-    local validator loaded with it, as it is not on chain yet."""
+    deployed by the time the IDL proposal executes, must run the proposal and its abort: probed, then both
+    executed on local validators loaded with it, as it is not on chain yet."""
     if not image:
-        raise Failure("idl-account = anchor: --probe-image is required, to check the build's IDL instructions on a "
-                      "local validator")
+        raise Failure("idl-account = anchor: --probe-image is required, to run the build's IDL proposal on a local "
+                      "validator")
     program, idl_address = onchain["program"], onchain["anchor_idl"]["address"]
-    idl_account = rpc.account(idl_address)
-    local = f"simulated on a local validator ({image})"
     # the fee must leave the payer rent exempt, or the simulation fails before the program runs
     least = rpc.rent(0) + FEE_MARGIN_LAMPORTS // 100
     payer = next((p for p in payers if p and (a := rpc.account(p)) and a["owner"] == SYSTEM_PROGRAM
@@ -1587,19 +1693,17 @@ def check_anchor_idl_handlers(rpc: Rpc, onchain: dict, built: bytes, payers: lis
         how = f"simulated on chain, fee payer {payer}"
         missing = undispatched_anchor_idl_handlers(rpc, program, idl_address, payer, ANCHOR_IDL_HANDLERS_BEFORE)
     else:
-        how = local
+        how = f"simulated on a local validator ({image})"
         deployed = rpc.account(onchain["programdata"])["data"][BPF_PROGRAMDATA_HEADER:]
-        missing = local_undispatched(image, program, deployed, idl_address, idl_account, ANCHOR_IDL_HANDLERS_BEFORE)
+        missing = missing_handlers(local_probe_errors(image, program, deployed, idl_address, rpc.account(idl_address),
+                                                      ANCHOR_IDL_HANDLERS_BEFORE), program, idl_address)
     if missing:
         raise Failure(f"idl-account = anchor: the deployed program does not run Anchor's IDL instructions {missing} "
                       f"({how}), which write and close the IDL buffers")
-    missing = local_undispatched(image, program, built, idl_address, idl_account, ANCHOR_IDL_HANDLERS_AFTER)
-    if missing:
-        raise Failure(f"idl-account = anchor: the build does not run Anchor's IDL instructions {missing} ({local}), "
-                      "which the IDL proposal and its abort run after the upgrade (Anchor 1.0 removed them; a no-idl "
-                      "build has none)")
-    checks = {"deployed": how, "build": local}
-    log(f"Anchor IDL instructions: {json.dumps(checks)}")
+    checks = {"deployed": how,
+              "proposal": rehearse_anchor_idl(rpc, onchain, idl, built, packed, image, refund_to, abort=False),
+              "abort": rehearse_anchor_idl(rpc, onchain, idl, built, packed, image, refund_to, abort=True)}
+    log(f"Anchor IDL checks: {json.dumps(checks)}")
     return checks
 
 
@@ -1647,8 +1751,8 @@ def cmd_plan(args):
         idl, idl_costs = anchor_idl_plan(rpc, onchain, raw, packed)
         costs.update(idl_costs)
         if idl["mode"] != "unchanged":
-            idl["handler_check"] = check_anchor_idl_handlers(
-                rpc, onchain, code, [onchain["idl_authority"], args.refund_to, args.proposer], args.probe_image)
+            idl["handler_check"] = check_anchor_idl(rpc, onchain, idl, code, packed, [
+                onchain["idl_authority"], args.refund_to, args.proposer], args.probe_image, args.refund_to)
             txs += 1 + -(-len(packed) // ANCHOR_IDL_WRITE_CHUNK)
     elif args.idl and Path(args.idl).is_file():
         if onchain.get("multisig"):
@@ -1748,16 +1852,23 @@ def write_anchor_idl_buffer(args, plan: dict):
     raw = Path(args.idl).read_bytes()
     if hashlib.sha256(raw).hexdigest() != plan["idl"]["sha256"]:
         raise Failure(f"{args.idl} is not the IDL of the plan")
-    packed = pack_idl(raw)
-    program = plan["program"]
     buffer = Keypair.generate()
     buffer.save(args.buffer_keypair)
+    write_anchor_idl_buffers(rpc, payer, buffer, plan["program"], pack_idl(raw), plan["idl"].get("resize"),
+                             args.compute_unit_price)
+    Path(args.out).write_text(buffer.pubkey + "\n")
+    github_output(idl_buffer=buffer.pubkey)
+
+
+def write_anchor_idl_buffers(rpc: Rpc, payer: Keypair, buffer: Keypair, program: str, packed: bytes,
+                             resize: dict | None, cu_price: int) -> tuple[str, str | None]:
+    """The IDL buffer and, with a resize, the empty one, both held by the payer. Returns their addresses."""
     size = ANCHOR_IDL_HEADER + len(packed)
     rent = rpc.rent(size)
     log(f"Anchor IDL buffer {buffer.pubkey}: {len(packed)} bytes packed, rent {sol(rent)} SOL")
     ixs = [ix_create_account(payer.pubkey, buffer.pubkey, rent, size, program),
            ix_anchor_idl_create_buffer(program, buffer.pubkey, payer.pubkey)]
-    empty = anchor_idl_empty_buffer(buffer.pubkey, program) if plan["idl"].get("resize") else None
+    empty = anchor_idl_empty_buffer(buffer.pubkey, program) if resize else None
     if empty:
         ixs += [ix_create_account_with_seed(payer.pubkey, buffer.pubkey, ANCHOR_IDL_EMPTY_SEED,
                                             rpc.rent(ANCHOR_IDL_HEADER), ANCHOR_IDL_HEADER, program),
@@ -1768,8 +1879,7 @@ def write_anchor_idl_buffer(args, plan: dict):
         if rpc.account(buffer.pubkey) is not None:
             break
         try:
-            send_and_confirm(rpc, payer, ixs, (buffer,), args.compute_unit_price, "create Anchor IDL buffer",
-                             resend=False)
+            send_and_confirm(rpc, payer, ixs, (buffer,), cu_price, "create Anchor IDL buffer", resend=False)
             break
         except ExpiredUnconfirmed as e:
             log(f"{e}; reading the buffer to decide")
@@ -1794,7 +1904,7 @@ def write_anchor_idl_buffer(args, plan: dict):
         chunk = packed[offset:offset + ANCHOR_IDL_WRITE_CHUNK]
         try:
             send_and_confirm(rpc, payer, [ix_anchor_idl_write(program, buffer.pubkey, payer.pubkey, chunk)],
-                             (), args.compute_unit_price, f"Anchor IDL write at {offset}", resend=False)
+                             (), cu_price, f"Anchor IDL write at {offset}", resend=False)
             offset += len(chunk)
         except ExpiredUnconfirmed as e:
             log(f"{e}; reading the buffer to decide")
@@ -1802,8 +1912,7 @@ def write_anchor_idl_buffer(args, plan: dict):
     check_anchor_idl_buffer(rpc, program, buffer.pubkey, packed, payer.pubkey)
     if empty:
         check_anchor_idl_buffer(rpc, program, empty, b"", payer.pubkey)
-    Path(args.out).write_text(buffer.pubkey + "\n")
-    github_output(idl_buffer=buffer.pubkey)
+    return buffer.pubkey, empty
 
 
 def check_anchor_idl_buffer(rpc: Rpc, program: str, address: str, packed: bytes, authority: str):
@@ -1857,7 +1966,10 @@ def check_upgrade_authority(rpc: Rpc, program: str, authority: str) -> dict:
 def cmd_extend(args):
     """Proposer mode: grows the program data with the permissionless ExtendProgram, before the vote, and only
     for the reviewed upgrade authority: the rent stays with the program. ExtendProgram grows the account each
-    time it runs, so it is sent again only when the program data, read past the expiry, still lacks room."""
+    time it runs, so it is sent again only when the program data, read past the expiry, still lacks room.
+
+    The permissionless instruction cannot bind the authority: one that moves between the check and the
+    extension landing leaves that rent spent on a program the run no longer proposes for."""
     rpc = Rpc(args.rpc)
     payer = Keypair.load(args.keypair)
     plan = read_json(args.plan)
@@ -1922,7 +2034,7 @@ def cmd_handoff(args):
     idl = plan.get("idl")
     anchor = bool(idl and idl.get("account") == "anchor")
     if args.idl_buffer and idl and idl["mode"] != "unchanged" and anchor:
-        ixs += anchor_idl_handoff(rpc, payer.pubkey, plan, onchain, args.idl_buffer)
+        ixs += anchor_idl_handoff(rpc, payer.pubkey, plan, args.idl_buffer)
     elif args.idl_buffer and idl and idl["mode"] != "unchanged":
         ixs.append(ix_pm_set_authority(args.idl_buffer, payer.pubkey, authority))
         prefund = max(0, rpc.rent(PM_HEADER + idl["packed_bytes"]) - rpc.balance(idl["metadata"]))
@@ -1944,7 +2056,14 @@ def cmd_handoff(args):
                       f"handoff: the buffer {args.program_buffer} is now held by {authority}, which can no longer "
                       f"upgrade; close it through {authority} (the abort) and restart the proposal with a new run")
     if args.idl_buffer and idl and idl["mode"] != "unchanged" and anchor:
-        idl_now = parse_anchor_idl(rpc.account(idl["address"]), idl["address"])
+        account = rpc.account(idl["address"])
+        if account is None or account["owner"] != plan["program"]:
+            aborts = ("the abort entries of multisig.json" if onchain.get("multisig") else "abort.yaml")
+            raise Failure(f"the Anchor IDL account {idl['address']} is gone or no longer the program's after the "
+                          f"handoff: the IDL proposal cannot execute. Close the buffers with the review artifact's "
+                          f"aborts, the program buffer with {aborts} and the IDL buffers with idl-abort.yaml, and "
+                          "restart the proposal with a new run")
+        idl_now = parse_anchor_idl(account, idl["address"])
         if idl_now["authority"] != idl["authority"]:
             raise Failure(f"the authority of the Anchor IDL account {idl['address']} changed to {idl_now['authority']} "
                           f"during the handoff: the IDL buffer {args.idl_buffer} is now held by {idl['authority']}, "
@@ -1964,7 +2083,7 @@ def cmd_handoff(args):
     log(f"handed off to {authority}")
 
 
-def anchor_idl_handoff(rpc: Rpc, payer: str, plan: dict, onchain: dict, idl_buffer: str) -> list[Ix]:
+def anchor_idl_handoff(rpc: Rpc, payer: str, plan: dict, idl_buffer: str) -> list[Ix]:
     """The IDL buffers to the IDL authority, and the rent the IDL proposal's IdlResize needs, prefunded."""
     program, idl = plan["program"], plan["idl"]
     account = rpc.account(idl["address"])
@@ -2542,6 +2661,10 @@ def anchor_idl_lines(idl: dict) -> list[str]:
                  f"transaction(s) of the IDL proposal" + (f"; {sol(extra)} SOL of rent stays with it." if extra else "."))
         if len(resize["steps"]) > 1:
             text += " The account reads empty from the first of them until the last one sets the new IDL."
+    if (idl.get("handler_check") or {}).get("proposal"):
+        text += (" The plan executed the IDL proposal and idl-abort against this build on local validators, with "
+                 "a local key signing as the IDL authority instead of the governance through CPI, and amounts at the "
+                 "local validator's rent.")
     return [text, ""]
 
 
@@ -2642,7 +2765,10 @@ def cmd_report(args):
             f"Buffers written and verified, still held by the proposer `{plan['proposer']}`.",
             "",
             "- **Proceed**: approve `handoff`: "
-            + ("extends the program data (irreversible), " if extend else "")
+            + ("extends the program data (irreversible, and, being permissionless, bound to no authority: should "
+               "the upgrade authority move while it lands, its rent is spent), "
+               if extend and extend["mode"] == "proposer" else "extends the program data (irreversible), "
+               if extend else "")
             + (f"program buffer to `{authority}`, IDL buffers to `{plan['idl']['authority']}`."
                if (plan.get("idl") or {}).get("account") == "anchor" and idl_buffer else f"buffers to `{authority}`."),
             f"- **Stop**: reject `handoff`, approve `refund`: all but fees back to `{args.refund_to}`.",

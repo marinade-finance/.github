@@ -572,6 +572,28 @@ def multisig_scenarios(args, work: Path, rpc: pb.Rpc, keys: dict[str, pb.Keypair
     n.check_upgraded(new_so, result, None)
     n.check_anchor_idl(result, str(small))
 
+    # n5: the upgrade executes, the IDL proposal is abandoned: idl-abort.yaml, executed through CPI against the
+    # upgraded build, closes both IDL buffers (the IDL outgrows the account) and leaves the IDL account's data
+    abandoned = work / "idl-m-abandoned.json"
+    big_idl(abandoned, 600, "x")
+    result = n.propose(old_so, str(abandoned), "n5", multisig, executor.pubkey)
+    resize = result["plan"]["idl"]["resize"]
+    assert resize and len(resize["steps"]) == 1, resize
+    assert all(how.startswith(("simulated", "IDL proposal executed", "idl-abort executed"))
+               for how in result["plan"]["idl"]["handler_check"].values()), result["plan"]["idl"]["handler_check"]
+    multisig.run(result["multisig"]["transactions"], (executor,))
+    n.check_upgraded(old_so, result, None)
+    empty = pb.anchor_idl_empty_buffer(result["idl_buffer"], n.program)
+    held = sum(rpc.account(b)["lamports"] for b in (result["idl_buffer"], empty))
+    before, refund_before = rpc.account(pb.anchor_idl_address(n.program)), rpc.balance(refund)
+    governance.execute(result["idl_payloads"]["abort"])
+    after = rpc.account(pb.anchor_idl_address(n.program))
+    assert rpc.account(result["idl_buffer"]) is None and rpc.account(empty) is None, "both IDL buffers closed"
+    assert (after["data"], after["lamports"]) == (before["data"], before["lamports"]), "the IDL account is unchanged"
+    assert json.loads(zlib.decompress(pb.parse_anchor_idl(after, "IDL")["data"])) == json.loads(small.read_bytes())
+    assert rpc.balance(refund) - refund_before == held, "the IDL buffers' rent to refund-to"
+    print(f"[{label}] n5: upgraded, then idl-abort executed against the upgraded build: {pb.sol(held)} SOL returned")
+
     def refused(what: str, expected: str, *argv: str):
         result = subprocess.run([sys.executable, "-I", TOOL, *argv], text=True, capture_output=True, check=False)
         assert result.returncode != 0, f"{what}: not refused"
@@ -581,28 +603,34 @@ def multisig_scenarios(args, work: Path, rpc: pb.Rpc, keys: dict[str, pb.Keypair
     proposer = keys["proposer"].pubkey
     idl_address = pb.anchor_idl_address(n.program)
     both = pb.ANCHOR_IDL_HANDLERS_BEFORE + pb.ANCHOR_IDL_HANDLERS_AFTER[:2]
-    # The plan proved the IDL instructions by simulation: the deployed program's on chain, the build's on a
-    # local validator. Here the probes pass for n (Anchor 0.31.1) and refuse the Program Metadata program.
+    # The plan simulated the deployed program's IDL instructions on chain, and executed the IDL proposal and
+    # idl-abort against the build on local validators. Here the probes pass for n (Anchor 0.31.1, deployed) and
+    # refuse the Program Metadata program.
     checks = pb.read_json(str(work / "n2-plan.json"))["idl"]["handler_check"]
-    assert checks["deployed"].startswith("simulated on chain") and "local validator" in checks["build"], checks
+    assert checks["deployed"].startswith("simulated on chain"), checks
+    assert checks["proposal"].startswith("IDL proposal executed on a local validator"), checks
+    assert checks["abort"].startswith("idl-abort executed on a local validator"), checks
     assert not pb.undispatched_anchor_idl_handlers(rpc, n.program, idl_address, refund, both)
     assert pb.undispatched_anchor_idl_handlers(rpc, pb.PROGRAM_METADATA, idl_address, refund, both) == list(both)
-    # a binary holding only the handlers' names is refused (n4 read the large IDL on chain, so n2's is a change)
+    # the planner refuses a binary holding only the handlers' names (n4 read the large IDL on chain, so n2's is a
+    # change)
     names_only = work / "pm-names.so"
     names_only.write_bytes((work / "pm.so").read_bytes() + b"".join(f"Instruction: {h}".encode() for h in both))
     refused("a build holding only the names of the IDL instructions", "the build does not run Anchor's IDL "
             "instructions ['IdlSetBuffer', 'IdlResizeAccount', 'IdlCloseAccount'] (simulated on a local validator",
             "plan", "--rpc", RPC, "--onchain", str(work / "n4-onchain.json"), "--so", str(names_only),
             "--idl", one_step, "--probe-image", args.image, "--out", str(work / "n5-plan.json"))
-    # an Anchor 1.x build answers them with InstructionFallbackNotFound (101) on a local validator
-    assert pb.local_undispatched(args.image, ANCHOR1_PROGRAM, Path(args.anchor1_so).read_bytes(),
-                                 pb.anchor_idl_address(ANCHOR1_PROGRAM), None,
-                                 pb.ANCHOR_IDL_HANDLERS_AFTER) == list(pb.ANCHOR_IDL_HANDLERS_AFTER)
+    # an Anchor 1.x build answers each of them with InstructionFallbackNotFound (101) on a local validator
+    errors = pb.local_probe_errors(args.image, ANCHOR1_PROGRAM, Path(args.anchor1_so).read_bytes(),
+                                   pb.anchor_idl_address(ANCHOR1_PROGRAM), None, pb.ANCHOR_IDL_HANDLERS_AFTER)
+    assert errors == {h: {"InstructionError": [0, {"Custom": 101}]} for h in pb.ANCHOR_IDL_HANDLERS_AFTER}, errors
+    print(f"Anchor 1.x build: {json.dumps(errors)}")
     # without an account to pay the simulation on chain, the deployed program runs on a local validator too
-    checks = pb.check_anchor_idl_handlers(rpc, pb.read_json(str(work / "n4-onchain.json")), Path(new_so).read_bytes(),
-                                          [], args.image)
+    plan4 = pb.read_json(str(work / "n4-plan.json"))
+    checks = pb.check_anchor_idl(rpc, pb.read_json(str(work / "n4-onchain.json")), plan4["idl"],
+                                 Path(new_so).read_bytes(), pb.pack_idl(small.read_bytes()), [], args.image, refund)
     assert all("local validator" in how for how in checks.values()), checks
-    print("IDL instruction probes: n passes; Program Metadata, names only and Anchor 1.x are refused")
+    print("IDL instruction checks: n passes; Program Metadata, names only and Anchor 1.x are refused")
 
     airdrop(rpc, proposer, 5)
     # an upgrade authority that changed since the plan gets no buffer, which stays the proposer's
@@ -816,6 +844,49 @@ def run_suite(args, mainnet_like: bool):
         validator.stop()
 
 
+class ScriptedRpc(pb.Rpc):
+    """An RPC that answers send_and_confirm from a script: getSignatureStatuses returns the next of
+    `statuses`, and the blockhash reads as expired from the first height read on."""
+
+    def __init__(self, statuses: list):
+        super().__init__("http://scripted.invalid", job_slot=False)
+        self.statuses = list(statuses)
+
+    def call(self, method, params=None, attempts=6):
+        if method == "getLatestBlockhash":
+            return {"value": {"blockhash": pb.SYSTEM_PROGRAM, "lastValidBlockHeight": 10}}
+        if method == "sendTransaction":
+            return "sent"
+        if method == "getSignatureStatuses":
+            return {"value": [self.statuses.pop(0)]}
+        if method == "getEpochInfo":
+            return {"blockHeight": 11, "absoluteSlot": 7}
+        raise AssertionError(f"unexpected {method}")
+
+
+def unit_tests():
+    """send_and_confirm's reading of statuses: an error raises only once confirmed; one seen at processed can
+    vanish with its fork, so at expiry it counts as not landed."""
+    payer = pb.Keypair.generate()
+    send = [pb.ix_transfer(payer.pubkey, pb.SYSTEM_PROGRAM, 1)]
+    err = {"InstructionError": [0, {"Custom": 1}]}
+    rpc = ScriptedRpc([None, {"err": err, "confirmationStatus": "processed", "slot": 5}])
+    try:
+        pb.send_and_confirm(rpc, payer, send, label="processed error", resend=False)
+        raise AssertionError("a processed error settled the transaction")
+    except pb.ExpiredUnconfirmed:
+        pass
+    rpc = ScriptedRpc([{"err": err, "confirmationStatus": "confirmed", "slot": 5}])
+    try:
+        pb.send_and_confirm(rpc, payer, send, label="confirmed error", resend=False)
+        raise AssertionError("a confirmed error was not raised")
+    except pb.ExpiredUnconfirmed:
+        raise AssertionError("a confirmed error read as unconfirmed") from None
+    except pb.Failure as e:
+        assert "failed" in str(e), e
+    print("unit: a processed error expires unconfirmed, a confirmed one fails")
+
+
 def mainnet_program(address: str, path: str | None) -> str:
     """The program's code as mainnet runs it (its program data after the header), cached at `path`."""
     target = Path(path) if path else Path(tempfile.gettempdir()) / f"pb-test-{address}.so"
@@ -842,6 +913,7 @@ def main():
     args.multisig_so = mainnet_program(MULTISIG_PROGRAM, args.multisig_so)
     args.otter_verify_so = mainnet_program(pb.OTTER_VERIFY, args.otter_verify_so)
     args.anchor1_so = mainnet_program(ANCHOR1_PROGRAM, args.anchor1_so)
+    unit_tests()
     if args.only != "all":
         run_suite(args, mainnet_like=True)
     if args.only != "mainnet":
