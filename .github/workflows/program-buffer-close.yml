@@ -69,6 +69,7 @@ jobs:
           signing: true
 
       - name: Load the proposer key
+        id: key
         shell: bash
         env:
           PB: ${{ steps.tools.outputs.script }}
@@ -82,6 +83,7 @@ jobs:
         run: python3 -I "$PB" close-buffers --rpc "$RPC_URL" --keypair "$RUNNER_TEMP/proposer.json" --refund-to "$REFUND_TO"
 
       - name: Return the proposer's balance
+        if: always() && steps.key.outcome == 'success'
         shell: bash
         env:
           PB: ${{ steps.tools.outputs.script }}

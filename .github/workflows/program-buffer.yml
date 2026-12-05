@@ -201,10 +201,10 @@ jobs:
           IDL_COMMITTED: ${{ inputs.idl-committed }}
         run: |
           python3 -I "$PB" settings --workspace source --file "$SETTINGS_FILE" --out pb/settings.json \
-            --library-name "$LIBRARY_NAME" --base-image "$BASE_IMAGE" \
-            --solana-verify-version "$SOLANA_VERIFY_VERSION" --cargo-args "$CARGO_ARGS" \
-            --idl "$IDL" --anchor-image "$ANCHOR_IMAGE" --idl-rust-toolchain "$IDL_RUST_TOOLCHAIN" \
-            --idl-committed "$IDL_COMMITTED"
+            --library-name="$LIBRARY_NAME" --base-image="$BASE_IMAGE" \
+            --solana-verify-version="$SOLANA_VERIFY_VERSION" --cargo-args="$CARGO_ARGS" \
+            --idl="$IDL" --anchor-image="$ANCHOR_IMAGE" --idl-rust-toolchain="$IDL_RUST_TOOLCHAIN" \
+            --idl-committed="$IDL_COMMITTED"
 
       - name: Pull the verifiable build image
         shell: bash
@@ -293,10 +293,10 @@ jobs:
           IDL_COMMITTED: ${{ inputs.idl-committed }}
         run: |
           python3 -I "$PB" settings --workspace source --file "$SETTINGS_FILE" --out pb/settings.json \
-            --library-name "$LIBRARY_NAME" --base-image "$BASE_IMAGE" \
-            --solana-verify-version "$SOLANA_VERIFY_VERSION" --cargo-args "$CARGO_ARGS" \
-            --idl "$IDL" --anchor-image "$ANCHOR_IMAGE" --idl-rust-toolchain "$IDL_RUST_TOOLCHAIN" \
-            --idl-committed "$IDL_COMMITTED"
+            --library-name="$LIBRARY_NAME" --base-image="$BASE_IMAGE" \
+            --solana-verify-version="$SOLANA_VERIFY_VERSION" --cargo-args="$CARGO_ARGS" \
+            --idl="$IDL" --anchor-image="$ANCHOR_IMAGE" --idl-rust-toolchain="$IDL_RUST_TOOLCHAIN" \
+            --idl-committed="$IDL_COMMITTED"
 
       - name: Pull the anchor image
         if: steps.settings.outputs.idl == 'anchor'
@@ -543,11 +543,6 @@ jobs:
       BUFFER: ${{ needs.write.outputs.buffer }}
       IDL_BUFFER: ${{ needs.write.outputs.idl-buffer }}
     steps:
-      # A rejected approval never starts the job, which is what tells refund to run.
-      - id: started
-        shell: bash
-        run: echo "started=true" >> "$GITHUB_OUTPUT"
-
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: program-buffer-build
@@ -565,6 +560,12 @@ jobs:
           PB: ${{ steps.tools.outputs.script }}
           KEYPAIR: ${{ secrets.PROGRAM_BUFFER_KEYPAIR }}
         run: python3 -I "$PB" load-key --proposer "$PROPOSER" --out "$RUNNER_TEMP/proposer.json"
+
+      # From here the authority can move, so refund must not run. Until here nothing moved: a rejected
+      # approval or a key that does not load leaves started unset, and refund runs.
+      - id: started
+        shell: bash
+        run: echo "started=true" >> "$GITHUB_OUTPUT"
 
       - name: Extend the program data
         shell: bash
@@ -647,6 +648,7 @@ jobs:
           signing: true
 
       - name: Load the proposer key
+        id: key
         shell: bash
         env:
           PB: ${{ steps.tools.outputs.script }}
@@ -660,7 +662,7 @@ jobs:
         run: python3 -I "$PB" close-buffers --rpc "$RPC_URL" --keypair "$RUNNER_TEMP/proposer.json" --refund-to "$REFUND_TO"
 
       - name: Return the proposer's balance
-        if: always()
+        if: always() && steps.key.outcome == 'success'
         shell: bash
         env:
           PB: ${{ steps.tools.outputs.script }}

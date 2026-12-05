@@ -624,16 +624,19 @@ def send_and_confirm(rpc: Rpc, payer: Keypair, ixs: list[Ix], extra_signers: tup
         while True:
             time.sleep(1.5)
             statuses = rpc.call("getSignatureStatuses", [sent, {"searchTransactionHistory": False}])["value"]
+            failed = None
             for sig, status in zip(sent, statuses, strict=True):
                 if status is None:
                     continue
                 if status.get("err"):
-                    raise Failure(f"{label}: transaction {sig} failed: {status['err']}")
-                if status.get("confirmationStatus") in ("confirmed", "finalized"):
+                    failed = failed or (sig, status["err"])
+                elif status.get("confirmationStatus") in ("confirmed", "finalized"):
                     log(f"{label}: confirmed {sig}")
                     if status.get("slot"):
                         rpc.saw_slot(status["slot"])
                     return sig
+            if failed:
+                raise Failure(f"{label}: transaction {failed[0]} failed: {failed[1]}")
             height = rpc.call("getBlockHeight", [{"commitment": "confirmed"}])
             if height > deadline_height:
                 log(f"{label}: blockhash expired (attempt {attempt + 1}/{attempts}), resending")
@@ -727,9 +730,13 @@ def read_bpf_buffer(rpc: Rpc, buffer: str) -> dict | None:
     }
 
 
-def read_pm_account(rpc: Rpc, address: str) -> dict | None:
+def read_pm_account(rpc: Rpc, address: str, prefunded_ok: bool = False) -> dict | None:
+    """None when the account does not exist; with `prefunded_ok` also when it only holds lamports
+    (System-owned, no data), as an aborted proposal leaves the canonical IDL address it prefunded."""
     account = rpc.account(address)
     if account is None:
+        return None
+    if prefunded_ok and account["owner"] == SYSTEM_PROGRAM and not account["data"]:
         return None
     if account["owner"] != PROGRAM_METADATA:
         raise Failure(f"{address} is not owned by the Program Metadata program")
@@ -812,8 +819,8 @@ SETTING_KEYS = ("library-name", "base-image", "solana-verify-version", "cargo-ar
 
 def crate_version(workspace: Path, library: str) -> str:
     """[package] version of the crate whose library is `library` ([lib] name, else the package name)."""
-    listed = subprocess.run(["git", "-C", str(workspace), "ls-files", "*Cargo.toml"], check=True,
-                            capture_output=True, text=True).stdout.split()
+    listed = [f for f in subprocess.run(["git", "-C", str(workspace), "ls-files", "-z", "*Cargo.toml"], check=True,
+                                        capture_output=True, text=True).stdout.split("\0") if f]
     root = workspace / "Cargo.toml"
     shared = None
     if root.is_file():
@@ -1095,7 +1102,7 @@ def cmd_onchain(args):
     info["verified_build"] = {"address": record, "exists": rpc.account(record) is not None,
                               "uploader_is_system": signer_account is None or signer_account["owner"] == SYSTEM_PROGRAM}
     metadata = canonical_metadata_address(args.program)
-    entry = read_pm_account(rpc, metadata)
+    entry = read_pm_account(rpc, metadata, prefunded_ok=True)
     info["idl"] = {"address": metadata, "exists": entry is not None}
     if entry is not None:
         content = unpack_pm_content(entry)
@@ -1131,6 +1138,9 @@ def cmd_plan(args):
                "mode": "update" if onchain["idl"]["exists"] else "create"}
         if onchain["idl"]["exists"] and idl["canonical_json_sha256"] == onchain["idl"]["canonical_json_sha256"]:
             idl["mode"] = "unchanged"
+        elif onchain["idl"]["exists"] and not onchain["idl"].get("mutable", True):
+            raise Failure(f"the IDL at {onchain['idl']['address']} is immutable and differs from this build's; "
+                          "it cannot be updated")
         if idl["mode"] != "unchanged":
             costs["idl_buffer_rent"] = rpc.rent(PM_HEADER + len(packed))
             held = onchain["idl"].get("lamports", 0) if idl["mode"] == "update" else rpc.balance(idl["metadata"])
@@ -1262,7 +1272,10 @@ def cmd_handoff(args):
     if plan.get("extend") and plan["extend"]["mode"] == "proposal":
         current = read_program(rpc, plan["program"])
         extend = extension_plan(rpc, current, plan["so_bytes"], checked=True)
-        if extend and extend["rent"]:
+        if not extend or (extend["bytes"], extend["steps"]) != (plan["extend"]["bytes"], plan["extend"]["steps"]):
+            raise Failure(f"the program data changed since the plan: it now needs extension {extend}, the plan and "
+                          f"the proposal carry {plan['extend']}; start a new run")
+        if extend["rent"]:
             ixs.append(ix_transfer(payer.pubkey, current["programdata"], extend["rent"]))
     idl = plan.get("idl")
     if args.idl_buffer and idl and idl["mode"] != "unchanged":
@@ -1341,7 +1354,8 @@ def cmd_sweep(args):
     balance = rpc.balance(payer.pubkey)
     open_buffers = find_buffers(rpc, payer.pubkey)
     # while a buffer is still open, keep the fees of the Program buffer close run that closes it
-    reserve = CLOSE_FEE_RESERVE if open_buffers else 0
+    # an account left with lamports must stay rent exempt
+    reserve = rpc.rent(0) + CLOSE_FEE_RESERVE if open_buffers else 0
     if reserve:
         log(f"{len(open_buffers)} buffer(s) still open; keeping {sol(reserve)} SOL for Program buffer close")
     amount = balance - LAMPORTS_PER_SIGNATURE - reserve
@@ -1368,8 +1382,8 @@ def proposal_transactions(plan: dict, onchain: dict, program_buffer: str, idl_bu
                           refund_to: str, verified_build: Ix | None = None,
                           close_anchor_idl: Ix | None = None) -> tuple[list[list[Ix]], list[list[Ix]]]:
     """The proposal's transactions, and the abort proposal that closes the buffers instead."""
-    # Each transaction grows an account by at most CPI_GROWTH_LIMIT; sizing comes first, and a
-    # transaction executed out of order fails without effect.
+    # Each transaction grows an account by at most CPI_GROWTH_LIMIT; sizing comes first. The listed
+    # order is required: a transaction whose prerequisites are not in place yet fails.
     program = onchain["program"]
     programdata = onchain["programdata"]
     authority = onchain["signer"]
@@ -1545,7 +1559,7 @@ def verification_section(settings: dict, plan: dict, args, program_buffer: str |
             regen = shlex.join(anchor_idl_argv(settings, "WORKDIR", "/work/idl.json")).replace(
                 "WORKDIR:/work", '"$PWD":/work')
         else:
-            regen = f"cp {settings['idl']} idl.json"
+            regen = shlex.join(["cp", "--", settings["idl"], "idl.json"])
         lines += [
             "",
             "IDL (sha256 of the key-sorted compact JSON):",
@@ -1748,6 +1762,10 @@ def cmd_decode(args):
     """Prints the instructions of InstructionData base64 values or a proposal transaction account."""
     if args.account:
         account = Rpc(args.rpc).account(args.account)
+        if account is None:
+            raise Failure(f"account {args.account} does not exist")
+        if account["data"][:1] != bytes([GOV_PROPOSAL_TRANSACTION_V2]):
+            raise Failure(f"{args.account} is not a governance proposal transaction")
         ixs = decode_proposal_transaction(account["data"])
     else:
         ixs = [decode_instruction_data(base64.b64decode(v))[0] for v in args.base64]
@@ -1780,6 +1798,11 @@ def cmd_check_proposal(args):
         {"memcmp": {"offset": 1, "bytes": args.proposal}}]}])
     onchain = sorted((base64.b64decode(a["account"]["data"][0]) for a in result),
                      key=lambda raw: (raw[33], int.from_bytes(raw[34:36], "little")))
+    positions = [(raw[33], int.from_bytes(raw[34:36], "little")) for raw in onchain]
+    if positions != [(0, i) for i in range(len(onchain))]:
+        ok = False
+        print(f"MISMATCH: transactions sit at (option, index) {positions}, expected option 0 with indices "
+              f"0 to {len(onchain) - 1}")
     expected = [group.split(",") for group in args.tx]
     if len(onchain) != len(expected):
         ok = False

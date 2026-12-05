@@ -67,16 +67,20 @@ class Validator:
             args += ["--upgradeable-program", address, f"/work/{so}", authority]
         for feature in deactivate:
             args += ["--deactivate-feature", feature]
-        run(*args)
-        self.rpc = pb.Rpc(RPC)
-        for _ in range(90):
-            try:
-                if self.rpc.call("getHealth", attempts=1) == "ok":
-                    return
-            except pb.Failure:
-                pass
-            time.sleep(1)
-        raise SystemExit("validator did not start")
+        try:
+            run(*args)
+            self.rpc = pb.Rpc(RPC)
+            for _ in range(90):
+                try:
+                    if self.rpc.call("getHealth", attempts=1) == "ok":
+                        return
+                except pb.Failure:
+                    pass
+                time.sleep(1)
+            raise SystemExit("validator did not start")
+        except BaseException:
+            self.stop()
+            raise
 
     def stop(self):
         subprocess.run(["docker", "rm", "-f", self.name], capture_output=True)
@@ -210,6 +214,9 @@ def big_idl(path: Path, entries: int, seed: str):
 def run_suite(args, mainnet_like: bool):
     work = Path(tempfile.mkdtemp(prefix="pb-test-"))
     os.chmod(work, 0o755)
+    # the tool keeps the slot of its last confirmed transaction in RUNNER_TEMP; a fresh ledger starts below it
+    (work / "runner-temp").mkdir()
+    os.environ["RUNNER_TEMP"] = str(work / "runner-temp")
     for name, src in (("pm.so", args.pm_so), ("old.so", args.old_so), ("new.so", args.new_so),
                       ("executor.so", args.executor_so)):
         (work / name).write_bytes(Path(src).read_bytes())
@@ -290,6 +297,16 @@ def run_suite(args, mainnet_like: bool):
         large, larger = work / "idl-large.json", work / "idl-larger.json"
         big_idl(large, 400, "a")
         big_idl(larger, 1300, "b")
+
+        # program b: the first IDL's proposal fails the vote; the abort leaves the canonical address prefunded,
+        # System-owned, and the next run still creates the IDL there
+        result = b.propose(new_so, str(large), "b0")
+        assert result["plan"]["idl"]["mode"] == "create"
+        governance.execute(result["payloads"]["abort"])
+        metadata = rpc.account(pb.canonical_metadata_address(program_b))
+        assert metadata and metadata["owner"] == pb.SYSTEM_PROGRAM and metadata["lamports"] > 0, metadata
+        assert rpc.account(result["program_buffer"]) is None and rpc.account(result["idl_buffer"]) is None
+        print(f"[{label}] b0: aborted, {pb.sol(metadata['lamports'])} SOL left at the canonical IDL address")
         for idl_file, tag, mode, so in ((large, "b1", "create", new_so), (larger, "b2", "update", old_so)):
             result = b.propose(so, str(idl_file), tag)
             assert result["plan"]["idl"]["mode"] == mode

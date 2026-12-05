@@ -249,7 +249,7 @@ The proposal's transactions are, in order:
 3. IDL allocate and extends.
 4. IDL write from the buffer, initialize (or set-data on an existing IDL), and close the IDL buffer to `refund-to`.
 
-The governance runs each proposal transaction as one instruction, and its inner instructions may grow an account by at most 10,240 bytes in total. Every growth is therefore split into transactions of at most that size. A transaction executed out of order fails without effect, and initialize always runs in the same transaction as its write.
+The governance runs each proposal transaction as one instruction, and its inner instructions may grow an account by at most 10,240 bytes in total. Every growth is therefore split into transactions of at most that size. Execute the transactions in the listed order: one whose prerequisites are not in place yet (an allocation before the program upgrade that pays for it, a write before its allocation) fails, and initialize always runs in the same transaction as its write.
 
 ### A build that outgrows its program data
 
