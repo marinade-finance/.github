@@ -17,8 +17,8 @@ Needs Docker, the `cryptography` package, and:
 - the Program Metadata program: `solana program dump ProgM6JCCvbYkfKqJYHePx4xxSUSqJp7rh8Lyv7nk7S pm.so`
 - tests/cpi-executor built: `cargo-build-sbf --manifest-path tests/cpi-executor/Cargo.toml`
 - two builds of one Anchor program (the deployed and the proposed .so) and its IDL
-- the multisig and otter-verify programs: --multisig-so and --otter-verify-so, dumped from mainnet
-  into those paths when missing
+- the multisig and otter-verify programs, and an Anchor 1.x build (validator-bonds): --multisig-so,
+  --otter-verify-so and --anchor1-so, dumped from mainnet into those paths when missing
 
     python3 tests/local_validator_test.py --pm-so pm.so --executor-so cpi_executor.so \\
         --old-so old.so --new-so new.so --idl idl.json
@@ -46,6 +46,7 @@ import program_buffer as pb  # noqa: E402
 TOOL = str(HERE.parent / "program_buffer.py")
 RPC = "http://127.0.0.1:8899"
 MULTISIG_PROGRAM = "msigmtwzgXJHj2ext4XJjCDmpbcMuufFb5cHuwg6Xdt"
+ANCHOR1_PROGRAM = "vBoNdEvzMrSai7is21XgVYik65mqtaKXuSdMBJ1xkW4"  # validator-bonds, built with Anchor 1.2.1
 
 
 def run(*argv: str, capture: bool = False) -> str:
@@ -272,7 +273,7 @@ class Scenario:
         vb = ["--verified-build"] if verified_build else []
         record = ["--settings", settings, "--repository", "example/repo", *vb]
         tool("plan", "--rpc", RPC, "--onchain", onchain, "--so", so, "--idl", idl or "", "--proposer", p,
-             "--refund-to", r, *record, "--out", plan)
+             "--refund-to", r, *record, "--probe-image", self.image, "--out", plan)
         plan_data = pb.read_json(plan)
         if idl:
             onchain_idl = pb.read_json(f"{compare_dir}/idl-compare.json")["onchain"]
@@ -297,7 +298,7 @@ class Scenario:
         tool("report", "--stage", "review", "--settings", settings, "--plan", plan, "--onchain", onchain,
              "--program-buffer", program_buffer, "--idl-buffer", idl_buffer, "--refund-to", r, "--executor", executor,
              "--repository", "example/repo", "--out-dir", review_dir, "--out", self.path(f"{tag}-review.md"))
-        tool("extend", "--rpc", RPC, "--keypair", self.path("proposer.json"), "--plan", plan)
+        tool("extend", "--rpc", RPC, "--keypair", self.path("proposer.json"), "--plan", plan, "--onchain", onchain)
         tool("handoff", "--rpc", RPC, "--keypair", self.path("proposer.json"), "--plan", plan, "--onchain", onchain,
              "--program-buffer", program_buffer, "--idl-buffer", idl_buffer, "--idl", idl or "", *record)
         tool("verify-buffer", "--rpc", RPC, "--buffer", program_buffer, "--so", so, "--authority", authority)
@@ -345,16 +346,78 @@ class Scenario:
         assert self.rpc.account(result["idl_buffer"]) is None and self.rpc.account(empty) is None, "IDL buffers closed"
 
 
-def outgrowing(work: Path, so: str, start: str, name: str, growth: int) -> str:
-    """`so`, or a copy padded with zeros so that it exceeds the `start` binary by `growth` bytes. Trailing
-    zeros change neither the program nor its executable hash, so the scenario holds for any build size."""
+def outgrowing(work: Path, so: str, start: str, name: str, growth: int, at_least: int = 0) -> str:
+    """`so`, or a copy padded with zeros so that it exceeds the `start` binary by `growth` bytes, and holds at
+    least `at_least`. Trailing zeros change neither the program nor its executable hash, so the scenario holds
+    for any build size."""
     code = Path(so).read_bytes()
-    size = (work / start).stat().st_size + growth
+    size = max((work / start).stat().st_size + growth, at_least)
     if len(code) >= size:
         return so
     (work / name).write_bytes(code.ljust(size, b"\0"))
     print(f"{name}: {Path(so).name} padded from {len(code)} to {size} bytes")
     return str(work / name)
+
+
+def signature_of(encoded: str) -> str:
+    return pb.b58encode(base64.b64decode(encoded)[1:65])  # after the compact signature count
+
+
+class LostSend:
+    """Within it, the first Anchor IDL write of write-idl-buffer (its second transaction) goes out, but its
+    response is lost and the RPC's repeat is refused with BlockhashNotFound, as a lagging node answers."""
+
+    def __init__(self):
+        self.signed: list[str] = []
+        self.lost: str | None = None
+
+    def __enter__(self):
+        real = self.real = pb.Rpc.call
+
+        def call(rpc, method, params=None, attempts=6):
+            if method != "sendTransaction":
+                return real(rpc, method, params, attempts)
+            sig = signature_of(params[0])
+            if sig not in self.signed:
+                self.signed.append(sig)
+            result = real(rpc, method, params, attempts)
+            if len(self.signed) == 2 and sig == self.signed[1] and not params[1].get("skipPreflight"):
+                self.lost = sig
+                raise pb.RpcError(method, {"code": -32002, "message": "Transaction simulation failed: Blockhash "
+                                           "not found", "data": {"err": "BlockhashNotFound", "logs": []}})
+            return result
+
+        pb.Rpc.call = call
+        return self
+
+    def __exit__(self, *exc):
+        pb.Rpc.call = self.real
+
+
+class MovedAuthority:
+    """Within it, once a transaction is sent, the program data reads with another upgrade authority: an
+    authority that moved while the handoff was in flight."""
+
+    def __init__(self, programdata: str, authority: str):
+        self.programdata, self.authority, self.sent = programdata, authority, False
+
+    def __enter__(self):
+        real = self.real = pb.Rpc.call
+
+        def call(rpc, method, params=None, attempts=6):
+            result = real(rpc, method, params, attempts)
+            self.sent = self.sent or method == "sendTransaction"
+            if self.sent and method == "getAccountInfo" and params[0] == self.programdata and result["value"]:
+                data = bytearray(base64.b64decode(result["value"]["data"][0]))
+                data[13:45] = pb.pubkey_bytes(self.authority)
+                result["value"]["data"][0] = base64.b64encode(bytes(data)).decode()
+            return result
+
+        pb.Rpc.call = call
+        return self
+
+    def __exit__(self, *exc):
+        pb.Rpc.call = self.real
 
 
 class HiddenWrite:
@@ -413,7 +476,8 @@ def multisig_scenarios(args, work: Path, rpc: pb.Rpc, keys: dict[str, pb.Keypair
     assert pb.read_program(rpc, n.program)["authority"] == multisig.signer
 
     # n1: the build outgrows the program data; the upgrade needs the executor's signature
-    grown = outgrowing(work, new_so, "otter.so", "new-n.so", 10 * pb.CPI_GROWTH_LIMIT)
+    # at least the size of old.so too, which n2 deploys without an extension
+    grown = outgrowing(work, new_so, "otter.so", "new-n.so", 10 * pb.CPI_GROWTH_LIMIT, Path(old_so).stat().st_size)
     before = pb.read_program(rpc, n.program)
     result = n.propose(grown, None, "n1", multisig, executor.pubkey)
     artifact, extend = result["multisig"], result["plan"]["extend"]
@@ -515,23 +579,30 @@ def multisig_scenarios(args, work: Path, rpc: pb.Rpc, keys: dict[str, pb.Keypair
         print(f"{what}: refused, as expected ({expected})")
 
     proposer = keys["proposer"].pubkey
-    # the plan proved by simulation that the deployed program runs the IDL instructions of the write job
-    checks = pb.read_json(str(work / "n2-plan.json"))["idl"]["handler_check"]
-    assert checks["deployed"].startswith("simulated"), checks
-    # a build without the names of the IDL instructions is refused (n4 read the large IDL on chain, so n2's
-    # IDL is a change)
-    refused("a build without the IDL instructions", "the build lacks Anchor's IDL instructions", "plan",
-            "--rpc", RPC, "--onchain", str(work / "n4-onchain.json"), "--so", str(work / "pm.so"),
-            "--idl", one_step, "--out", str(work / "n5-plan.json"))
-    # the build's check is by name, a heuristic: a binary with the names and without the handlers passes it.
-    # On chain the simulation tells: here that binary's code, the Program Metadata program, runs none of them
-    names_only = (work / "pm.so").read_bytes() + b"".join(
-        f"Instruction: {h}".encode() for h in pb.ANCHOR_IDL_HANDLERS_BEFORE + pb.ANCHOR_IDL_HANDLERS_AFTER)
-    assert not pb.missing_anchor_idl_handlers(names_only, pb.ANCHOR_IDL_HANDLERS_AFTER), "names only pass by name"
     idl_address = pb.anchor_idl_address(n.program)
-    assert pb.undispatched_anchor_idl_handlers(rpc, pb.PROGRAM_METADATA, idl_address, refund) == list(
-        pb.ANCHOR_IDL_HANDLERS_BEFORE), "the simulation refuses a program without the handlers"
-    assert not pb.undispatched_anchor_idl_handlers(rpc, n.program, idl_address, refund)
+    both = pb.ANCHOR_IDL_HANDLERS_BEFORE + pb.ANCHOR_IDL_HANDLERS_AFTER[:2]
+    # The plan proved the IDL instructions by simulation: the deployed program's on chain, the build's on a
+    # local validator. Here the probes pass for n (Anchor 0.31.1) and refuse the Program Metadata program.
+    checks = pb.read_json(str(work / "n2-plan.json"))["idl"]["handler_check"]
+    assert checks["deployed"].startswith("simulated on chain") and "local validator" in checks["build"], checks
+    assert not pb.undispatched_anchor_idl_handlers(rpc, n.program, idl_address, refund, both)
+    assert pb.undispatched_anchor_idl_handlers(rpc, pb.PROGRAM_METADATA, idl_address, refund, both) == list(both)
+    # a binary holding only the handlers' names is refused (n4 read the large IDL on chain, so n2's is a change)
+    names_only = work / "pm-names.so"
+    names_only.write_bytes((work / "pm.so").read_bytes() + b"".join(f"Instruction: {h}".encode() for h in both))
+    refused("a build holding only the names of the IDL instructions", "the build does not run Anchor's IDL "
+            "instructions ['IdlSetBuffer', 'IdlResizeAccount', 'IdlCloseAccount'] (simulated on a local validator",
+            "plan", "--rpc", RPC, "--onchain", str(work / "n4-onchain.json"), "--so", str(names_only),
+            "--idl", one_step, "--probe-image", args.image, "--out", str(work / "n5-plan.json"))
+    # an Anchor 1.x build answers them with InstructionFallbackNotFound (101) on a local validator
+    assert pb.local_undispatched(args.image, ANCHOR1_PROGRAM, Path(args.anchor1_so).read_bytes(),
+                                 pb.anchor_idl_address(ANCHOR1_PROGRAM), None,
+                                 pb.ANCHOR_IDL_HANDLERS_AFTER) == list(pb.ANCHOR_IDL_HANDLERS_AFTER)
+    # without an account to pay the simulation on chain, the deployed program runs on a local validator too
+    checks = pb.check_anchor_idl_handlers(rpc, pb.read_json(str(work / "n4-onchain.json")), Path(new_so).read_bytes(),
+                                          [], args.image)
+    assert all("local validator" in how for how in checks.values()), checks
+    print("IDL instruction probes: n passes; Program Metadata, names only and Anchor 1.x are refused")
 
     airdrop(rpc, proposer, 5)
     # an upgrade authority that changed since the plan gets no buffer, which stays the proposer's
@@ -544,23 +615,47 @@ def multisig_scenarios(args, work: Path, rpc: pb.Rpc, keys: dict[str, pb.Keypair
             "handoff", "--rpc", RPC, "--keypair", str(work / "proposer.json"), "--plan", str(work / "n4-plan.json"),
             "--onchain", str(work / "n4-stale-onchain.json"), "--program-buffer", held)
     assert pb.read_bpf_buffer(rpc, held)["authority"] == proposer, "the buffer stays the proposer's"
-    tool("close-buffers", "--rpc", RPC, "--keypair", str(work / "proposer.json"), "--refund-to", refund)
-    assert not pb.find_buffers(rpc, proposer)
+    # an authority that moves while the handoff is in flight: the handoff fails, the buffer is the authority's
+    # it went to, which closes it
+    try:
+        with MovedAuthority(pb.programdata_address(n.program), refund):
+            pb.cmd_handoff(argparse.Namespace(
+                rpc=RPC, keypair=str(work / "proposer.json"), plan=str(work / "n4-plan.json"),
+                onchain=str(work / "n4-onchain.json"), program_buffer=held, idl_buffer="", idl="",
+                compute_unit_price=0, verified_build=False, settings="", repository=""))
+        raise AssertionError("the handoff missed the moved authority")
+    except pb.Failure as e:
+        assert f"changed to {refund} during the handoff: the buffer {held} is now held by {multisig.signer}" in str(e)
+        print(f"handoff during an authority move refused, as expected: {str(e)[:120]}")
+    multisig.run([pb.multisig_entry("close-buffer", pb.ix_bpf_close_buffer(held, refund, multisig.signer))])
+    assert rpc.account(held) is None and not pb.find_buffers(rpc, proposer)
 
     # a run that fails after writing the Anchor IDL buffers: close-buffers --program closes them; until then
-    # sweep --program keeps the fees of that close. The first chunk's write lands while the RPC shows no
-    # status for it: the writer reads the buffer instead of sending the chunk again.
+    # sweep --program keeps the fees of that close. Twice: the first chunk's write lands while the RPC shows
+    # no status for it, so the writer reads the buffer instead of sending the chunk again; and its first send
+    # loses its response and the RPC's repeat is refused, so the writer polls rather than signing another.
     idl_account = rpc.account(idl_address)
-    with HiddenWrite() as hidden:
+    plan3 = pb.read_json(str(work / "n3-plan.json"))
+    packed = pb.pack_idl(large.read_bytes())
+
+    def write(tag: str) -> dict:
         pb.write_anchor_idl_buffer(argparse.Namespace(
             rpc=RPC, keypair=str(work / "proposer.json"), idl=str(large), compute_unit_price=0,
-            buffer_keypair=str(work / "idl-buffer-keypair.json"), out=str(work / "idl-buffer.txt")),
-            pb.read_json(str(work / "n3-plan.json")))
+            buffer_keypair=str(work / f"idl-buffer-{tag}.json"), out=str(work / f"idl-buffer-{tag}.txt")), plan3)
+        return pb.parse_anchor_idl(rpc.account(Path(work / f"idl-buffer-{tag}.txt").read_text().strip()), tag)
+
+    with HiddenWrite() as hidden:
+        written = write("hidden")
     assert hidden.target and hidden.hidden >= 2, "a landed write showed no status"
-    written = pb.parse_anchor_idl(rpc.account(Path(work / "idl-buffer.txt").read_text().strip()), "IDL buffer")
-    assert written["data"] == pb.pack_idl(large.read_bytes()), "no chunk appended twice"
+    assert written["data"] == packed, "no chunk appended twice"
     print(f"a landed write hidden from {hidden.hidden} status reads: the buffer holds the IDL once")
-    assert len(pb.find_anchor_idl_buffers(rpc, proposer, n.program)) == 2, "IDL and empty buffers"
+    with LostSend() as lost:
+        written = write("lost")
+    chunks = -(-len(packed) // pb.ANCHOR_IDL_WRITE_CHUNK)
+    assert lost.lost and len(lost.signed) == 1 + chunks, f"{len(lost.signed)} signed, {1 + chunks} transactions"
+    assert written["data"] == packed, "no chunk appended twice"
+    print(f"a write whose response was lost: {len(lost.signed)} transactions signed once each, the IDL once")
+    assert len(pb.find_anchor_idl_buffers(rpc, proposer, n.program)) == 4, "two IDL and two empty buffers"
     tool("sweep", "--rpc", RPC, "--keypair", str(work / "proposer.json"), "--refund-to", refund, "--program", n.program)
     assert rpc.balance(proposer) == rpc.rent(0) + pb.CLOSE_FEE_RESERVE, "the sweep keeps the reserve"
     tool("close-buffers", "--rpc", RPC, "--keypair", str(work / "proposer.json"), "--refund-to", refund,
@@ -741,10 +836,12 @@ def main():
     p.add_argument("--image", default="solanafoundation/solana-verifiable-build:4.0.3")
     p.add_argument("--multisig-so", help=f"{MULTISIG_PROGRAM}, dumped from mainnet when missing")
     p.add_argument("--otter-verify-so", help=f"{pb.OTTER_VERIFY}, dumped from mainnet when missing")
+    p.add_argument("--anchor1-so", help=f"{ANCHOR1_PROGRAM}, an Anchor 1.x build, dumped from mainnet when missing")
     p.add_argument("--only", choices=("mainnet", "all"), default=None)
     args = p.parse_args()
     args.multisig_so = mainnet_program(MULTISIG_PROGRAM, args.multisig_so)
     args.otter_verify_so = mainnet_program(pb.OTTER_VERIFY, args.otter_verify_so)
+    args.anchor1_so = mainnet_program(ANCHOR1_PROGRAM, args.anchor1_so)
     if args.only != "all":
         run_suite(args, mainnet_like=True)
     if args.only != "mainnet":
