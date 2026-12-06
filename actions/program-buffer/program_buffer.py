@@ -2730,8 +2730,8 @@ def multisig_section(artifact: dict, refund_to: str, review: bool, program: str,
         f"The executor `{executor}` co-signs every transaction, the abort's too: it is the last account of each "
         "instruction, a signer the inner program leaves unread, and the multisig program passes the stored signer "
         "flags on, so once approved, none executes without the executor's signature. Keep the executor's key until "
-        "the upgrade executes or the abort does: without it, the buffer can only be closed by a new multisig "
-        "transaction proposed outside this artifact.",
+        "every transaction has executed, or the abort has: without it, an approved entry cannot execute, and "
+        "recovery takes a new multisig transaction proposed outside this artifact.",
         "",
     ]
     for i, entry in enumerate(artifact["transactions"], 1):
