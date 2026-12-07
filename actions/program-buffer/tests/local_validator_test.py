@@ -310,8 +310,26 @@ class Scenario:
         assert simulated.startswith("not simulated" if proposal_extends else "simulated as"), simulated
         # a re-run after the handoff landed sends nothing and passes its checks
         balance = self.rpc.balance(p)
-        tool(*handoff)
+        tool(*handoff, "--out", self.path(f"{tag}-upgrade-check-rerun.txt"))
         assert self.rpc.balance(p) == balance, "the re-run handoff sent a transaction"
+        assert Path(self.path(f"{tag}-upgrade-check-rerun.txt")).read_text().startswith("not simulated in this attempt")
+        # a re-run still checks that the proposal fits the chain: here an account grown after the handoff
+        grown = []
+        if (plan_data.get("extend") or {}).get("mode") == "proposal":
+            grown.append((pb.programdata_address(self.program), pb.CPI_GROWTH_LIMIT, "the program data changed"))
+        if plan_data.get("idl") and plan_data["idl"].get("mode") == "update" and "metadata" in plan_data["idl"]:
+            grown.append((plan_data["idl"]["metadata"], 100, "the Program Metadata IDL"))
+        for address, extra, expected in grown:
+            try:
+                with GrownAccount(address, extra):
+                    pb.cmd_handoff(argparse.Namespace(
+                        rpc=RPC, keypair=self.path("proposer.json"), plan=plan, onchain=onchain,
+                        program_buffer=program_buffer, idl_buffer=idl_buffer, idl=idl or "", compute_unit_price=0,
+                        verified_build=verified_build, settings=settings, repository="example/repo", out=""))
+                raise AssertionError(f"{tag}: a re-run passed with {address} grown")
+            except pb.Failure as e:
+                assert expected in str(e) and "close the buffers with the review artifact's aborts" in str(e), e
+                print(f"{tag}: re-run refused after {address} grew, as expected")
         tool("verify-buffer", "--rpc", RPC, "--buffer", program_buffer, "--so", so, "--authority", authority)
         out_dir = self.path(f"{tag}-proposal")
         tool("proposal", "--plan", plan, "--onchain", onchain, "--settings", settings, "--program-buffer",
@@ -424,6 +442,29 @@ class MovedAuthority:
                 data = bytearray(base64.b64decode(result["value"]["data"][0]))
                 data[13:45] = pb.pubkey_bytes(self.authority)
                 result["value"]["data"][0] = base64.b64encode(bytes(data)).decode()
+            return result
+
+        pb.Rpc.call = call
+        return self
+
+    def __exit__(self, *exc):
+        pb.Rpc.call = self.real
+
+
+class GrownAccount:
+    """Within it, `address` reads `extra` bytes larger: an account another proposal grew after the handoff."""
+
+    def __init__(self, address: str, extra: int):
+        self.address, self.extra = address, extra
+
+    def __enter__(self):
+        real = self.real = pb.Rpc.call
+
+        def call(rpc, method, params=None, attempts=6):
+            result = real(rpc, method, params, attempts)
+            if method == "getAccountInfo" and params[0] == self.address and result["value"]:
+                data = base64.b64decode(result["value"]["data"][0]) + bytes(self.extra)
+                result["value"]["data"][0] = base64.b64encode(data).decode()
             return result
 
         pb.Rpc.call = call
@@ -1108,16 +1149,47 @@ def unit_tests():
         assert [c.split(" ", 1)[1] for c in found["commits"]] == ["feature commit", "fix commit"], found["commits"]
         assert "2 files changed" in found["stat"][-1], found["stat"]
         lines = "\n".join(pb.source_changes_lines(found, "example/repo"))
-        assert f"https://github.com/example/repo/compare/{deployed}..." in lines and "fix commit" in lines, lines
+        assert f"https://github.com/example/repo/compare/{deployed}..{found['to']})" in lines and "fix commit" in lines, lines
     result, found = diff("", {"git_url": "https://github.com/other/repo", "commit": deployed})
     assert result.returncode == 0 and found is None, "another repository's record lists nothing"
     result, found = diff("", {"git_url": "https://github.com/example/repo", "commit": "f" * 40})
     assert result.returncode == 0 and found is None and "not a commit of the built repository" in result.stderr
+    # a branch of the checkout, which actions/checkout fetches as origin/<branch>
+    subprocess.run([*git, "update-ref", "refs/remotes/origin/release", deployed], check=True)
+    result, found = diff("release")
+    assert result.returncode == 0 and found and found["from"] == deployed, result.stderr
     result, found = diff("nosuch")
     assert result.returncode and "deployed-ref 'nosuch' is not a commit of the built repository" in result.stderr
+    result, found = diff("--all")
+    assert result.returncode and "deployed-ref '--all' is not a commit of the built repository" in result.stderr
+    # a rollback: the deployed release is a later commit, which the build lacks
+    subprocess.run([*git, "checkout", "-q", "-b", "later"], check=True)
+    (repo / "later.rs").write_text("// later\n")
+    subprocess.run([*git, "add", "-A"], check=True)
+    subprocess.run([*git, "commit", "-q", "-m", "later commit"], check=True)
+    subprocess.run([*git, "checkout", "-q", "-"], check=True)
+    result, found = diff("later")
+    assert result.returncode == 0 and found and not found["ancestor"] and not found["commits"], found
+    assert [c.split(" ", 1)[1] for c in found["dropped"]] == ["later commit"], found
+    lines = "\n".join(pb.source_changes_lines(found, "example/repo"))
+    assert f"compare/{found['from']}..{found['to']})" in lines and "removes these 1 commit(s)" in lines, lines
+    # a proposer that is the upgrade authority itself has nothing to hand off
+    same = pb.Keypair.generate()
+    same.save(str(work / "same.json"))
+    pb.write_json(str(work / "onchain-same.json"), {"signer": same.pubkey})
+    pb.write_json(str(work / "plan-same.json"), {"program": prog})
+    try:
+        pb.cmd_handoff(argparse.Namespace(
+            rpc="http://127.0.0.1:9", keypair=str(work / "same.json"), plan=str(work / "plan-same.json"),
+            onchain=str(work / "onchain-same.json"), program_buffer=prog, idl_buffer="", idl="", compute_unit_price=0,
+            verified_build=False, settings="", repository="", out=""))
+        raise AssertionError("a handoff to the proposer itself ran")
+    except pb.Failure as e:
+        assert "is the upgrade authority: there is nothing to hand off" in str(e), e
     shutil.rmtree(work)
-    print("unit: source changes from a tag, a commit and the verified-build record's commit; an unknown "
-          "deployed-ref fails, an unknown record commit only warns")
+    print("unit: source changes from a tag, a commit, a later commit (rollback) and the verified-build record's "
+          "commit; an unknown deployed-ref fails, an unknown record commit only warns; a proposer that is the "
+          "upgrade authority is refused")
 
 
 def mainnet_program(address: str, path: str | None) -> str:

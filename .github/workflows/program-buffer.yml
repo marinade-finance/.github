@@ -132,8 +132,8 @@ on:
         type: string
       deployed-ref:
         description: >-
-          Commit or tag of the deployed release. The summary lists the commits and files changed from it to `ref`.
-          Defaults to the commit of the program's verified-build record when that names this repository.
+          Commit, tag or branch of the deployed release. The summary lists the commits and files changed from it
+          to `ref`. Defaults to the commit of the program's verified-build record when that names this repository.
         required: false
         default: ""
         type: string

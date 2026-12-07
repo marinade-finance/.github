@@ -1338,9 +1338,14 @@ def cmd_source_diff(args):
         log("no deployed-ref, and no verified-build record of this repository: no source changes listed")
         return
     git = ["git", "-C", args.workspace]
-    found = subprocess.run([*git, "rev-parse", "--verify", "--quiet", f"{base}^{{commit}}"], capture_output=True,
-                           text=True, check=False)
-    if base.startswith("-") or found.returncode:
+    found = None
+    # a branch of the checkout is only origin/<branch>
+    for name in ([] if base.startswith("-") else [base, f"origin/{base}"]):
+        found = subprocess.run([*git, "rev-parse", "--verify", "--quiet", f"{name}^{{commit}}"], capture_output=True,
+                               text=True, check=False)
+        if not found.returncode:
+            break
+    if found is None or found.returncode:
         message = f"{origin} {base!r} is not a commit of the built repository"
         if args.base:
             raise Failure(message)
@@ -1354,6 +1359,7 @@ def cmd_source_diff(args):
     ancestor = subprocess.run([*git, "merge-base", "--is-ancestor", start, head], check=False).returncode == 0
     write_json(args.out, {"base": base, "origin": origin, "from": start, "to": head, "ancestor": ancestor,
                           "commits": out("log", "--format=%h %s", f"{start}..{head}").splitlines(),
+                          "dropped": out("log", "--format=%h %s", f"{head}..{start}").splitlines(),
                           "stat": out("diff", "--stat=100", start, head).splitlines()})
     log(f"source changes from {base} ({start}) to {head} written to {args.out}")
 
@@ -1364,15 +1370,18 @@ def source_changes_lines(diff: dict, repository: str) -> list[str]:
         more = [f"... {len(rows) - shown} more"] if len(rows) > shown else []
         return ["```text", *rows[:shown], *more, "```"]
 
-    compare = f"https://github.com/{repository}/compare/{diff['from']}...{diff['to']}"
+    # two dots: the diff of the two commits, as the diffstat, which a rollback's merge base would hide
+    compare = f"https://github.com/{repository}/compare/{diff['from']}..{diff['to']}"
     lines = ["## Source changes", "",
              (f"From `{diff['base']}` ({diff['origin']}, `{diff['from'][:7]}`) to the built `{diff['to'][:7]}`: "
               f"{len(diff['commits'])} commit(s), [compare]({compare}). Nothing checks that it built to the "
               "deployed hash."), ""]
-    if not diff["ancestor"]:
-        lines += ["It is not an ancestor of the built commit: these are the built commit's commits it lacks.", ""]
     if diff["commits"]:
         lines += text(diff["commits"], SOURCE_COMMITS_SHOWN) + [""]
+    if diff.get("dropped"):
+        lines += [(f"`{diff['base']}` is not an ancestor of the built commit (a rollback, or another branch): the "
+                   f"upgrade also removes these {len(diff['dropped'])} commit(s), which the build lacks:"), ""]
+        lines += text(diff["dropped"], SOURCE_COMMITS_SHOWN) + [""]
     if diff["stat"]:
         # the last line is the summary, kept however many files changed
         lines += text(diff["stat"][:-1], SOURCE_STAT_SHOWN)[:-1] + [diff["stat"][-1], "```", ""]
@@ -2163,7 +2172,7 @@ def simulate_upgrade(rpc: Rpc, plan: dict, program: dict, buffer: str, holder: s
     return f"simulated as `{authority}` with the buffer handed to it: the loader accepts it"
 
 
-def check_pm_idl_unchanged(rpc: Rpc, plan: dict, onchain: dict):
+def check_pm_idl_unchanged(rpc: Rpc, plan: dict, onchain: dict, restart: str = "start a new run"):
     """The Program Metadata IDL as the plan sized the proposal's IDL transactions from it."""
     idl = plan["idl"]
     entry = read_pm_account(rpc, idl["metadata"], prefunded_ok=True)
@@ -2174,7 +2183,20 @@ def check_pm_idl_unchanged(rpc: Rpc, plan: dict, onchain: dict):
     was = None if idl["mode"] == "create" else {"size": onchain["idl"]["size"], "mutable": True}
     if now != was:
         raise Failure(f"the Program Metadata IDL {idl['metadata']} changed since the plan: it reads {now}, the "
-                      f"proposal's IDL transactions are for {was}; start a new run")
+                      f"proposal's IDL transactions are for {was}; {restart}")
+
+
+def check_anchor_idl_size(rpc: Rpc, plan: dict, onchain: dict, restart: str):
+    """The Anchor IDL account at the size the IDL proposal's resize was planned from."""
+    idl = plan["idl"]
+    account = rpc.account(idl["address"])
+    if account is None or account["owner"] != plan["program"]:
+        return  # the post-checks report it
+    size = parse_anchor_idl(account, idl["address"])["size"]
+    want = idl["resize"]["from"] if idl.get("resize") else onchain["anchor_idl"]["size"]
+    if size != want:
+        raise Failure(f"the Anchor IDL account {idl['address']} is {size} bytes, the IDL proposal was planned for "
+                      f"{want}; {restart}")
 
 
 def cmd_handoff(args):
@@ -2185,27 +2207,40 @@ def cmd_handoff(args):
     plan = read_json(args.plan)
     onchain = read_json(args.onchain)
     authority = onchain["signer"]
+    if payer.pubkey == authority:
+        raise Failure(f"the proposer {payer.pubkey} is the upgrade authority: there is nothing to hand off")
     current = check_upgrade_authority(rpc, plan["program"], authority)
     idl = plan.get("idl")
     idl_changed = bool(args.idl_buffer and idl and idl["mode"] != "unchanged")
     anchor = idl_changed and idl.get("account") == "anchor"
     held = read_bpf_buffer(rpc, args.program_buffer)
-    if held and held["authority"] == authority and held["hash"] == plan["built_hash"]:
-        # the transaction is atomic: a buffer that reads handed over means all of it landed
+    # the transaction is atomic: a buffer that reads handed over means all of it landed
+    landed = bool(held and held["authority"] == authority and held["hash"] == plan["built_hash"])
+    restart = ("close the buffers with the review artifact's aborts and start a new run" if landed
+               else "start a new run")
+    # what the proposal needs from the chain, checked on a re-run too
+    extend = None
+    if plan.get("extend") and plan["extend"]["mode"] == "proposal":
+        extend = extension_plan(rpc, current, plan["so_bytes"], checked=True)
+        if not extend or (extend["bytes"], extend["steps"]) != (plan["extend"]["bytes"], plan["extend"]["steps"]):
+            raise Failure(f"the program data changed since the plan: it now needs extension {extend}, the plan and "
+                          f"the proposal carry {plan['extend']}; {restart}")
+    if idl_changed and not anchor:
+        check_pm_idl_unchanged(rpc, plan, onchain, restart)
+    if landed:
         log(f"buffer {args.program_buffer} already belongs to {authority}: the handoff landed before; checking only")
+        if anchor:
+            check_anchor_idl_size(rpc, plan, onchain, restart)
+        if args.out:
+            Path(args.out).write_text("not simulated in this attempt: the handoff had already landed, and an attempt "
+                                      "simulates before it sends\n")
     else:
         ixs = [ix_bpf_set_buffer_authority(args.program_buffer, payer.pubkey, authority)]
-        if plan.get("extend") and plan["extend"]["mode"] == "proposal":
-            extend = extension_plan(rpc, current, plan["so_bytes"], checked=True)
-            if not extend or (extend["bytes"], extend["steps"]) != (plan["extend"]["bytes"], plan["extend"]["steps"]):
-                raise Failure(f"the program data changed since the plan: it now needs extension {extend}, the plan "
-                              f"and the proposal carry {plan['extend']}; start a new run")
-            if extend["rent"]:
-                ixs.append(ix_transfer(payer.pubkey, current["programdata"], extend["rent"]))
+        if extend and extend["rent"]:
+            ixs.append(ix_transfer(payer.pubkey, current["programdata"], extend["rent"]))
         if anchor:
             ixs += anchor_idl_handoff(rpc, payer.pubkey, plan, args.idl_buffer)
         elif idl_changed:
-            check_pm_idl_unchanged(rpc, plan, onchain)
             ixs.append(ix_pm_set_authority(args.idl_buffer, payer.pubkey, authority))
             prefund = max(0, rpc.rent(PM_HEADER + idl["packed_bytes"]) - rpc.balance(idl["metadata"]))
             if prefund:
