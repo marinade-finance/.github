@@ -1,7 +1,6 @@
 name: Program buffer (reusable)
 
-# See README "Program buffer proposals". Callers share one `concurrency` group with
-# program-buffer-close: a failed run closes every buffer the proposer key holds.
+# See README "Program buffer proposals"; callers share one `concurrency` group with program-buffer-close.
 
 permissions:
   contents: read
@@ -69,7 +68,7 @@ on:
         description: >-
           TOML read at `ref` whose keys (library-name, base-image, solana-verify-version, cargo-args,
           idl, anchor-image, idl-rust-toolchain, idl-committed, idl-account, multisig-tool) override the inputs of
-          the same name.
+          the same name; close-anchor-idl is set only there.
         required: false
         default: .github/program-buffer.toml
         type: string
@@ -131,6 +130,13 @@ on:
         required: false
         default: ""
         type: string
+      deployed-ref:
+        description: >-
+          Commit or tag of the deployed release. The summary lists the commits and files changed from it to `ref`.
+          Defaults to the commit of the program's verified-build record when that names this repository.
+        required: false
+        default: ""
+        type: string
       verified-build:
         description: >-
           Add the explorer's verified-build record (otter-verify), signed by the upgrade authority, to the
@@ -179,8 +185,7 @@ on:
         value: ${{ jobs.plan.outputs.upgrade-needed }}
 
 jobs:
-  # build (verifiable build) and idl (anchor idl build) compile the program for different targets with
-  # different toolchains, so they share nothing and run in parallel; plan joins them.
+  # build and idl compile for different targets with different toolchains, so they run in parallel; plan joins them
   build:
     runs-on: ubuntu-24.04
     timeout-minutes: 90
@@ -245,6 +250,8 @@ jobs:
           ref: ${{ inputs.ref }}
           path: source
           persist-credentials: false
+          # the history the source changes since the deployed release are listed from
+          fetch-depth: 0
 
       - id: tools
         uses: $/actions/program-buffer
@@ -294,6 +301,14 @@ jobs:
           path: ~/.cargo/bin/solana-verify
           key: solana-verify-${{ runner.os }}-${{ steps.settings.outputs.solana-verify-version }}
 
+      # solana-verify <= 0.4.11 (marinade-config pins it) builds hidapi
+      - name: Install libudev for hidapi
+        if: steps.cache-solana-verify.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libudev-dev pkg-config
+
       - name: Install solana-verify
         if: steps.cache-solana-verify.outputs.cache-hit != 'true'
         shell: bash
@@ -319,6 +334,15 @@ jobs:
         run: |
           python3 -I "$PB" onchain --rpc "$RPC_URL" --program "$PROGRAM_ID" --governance "$GOVERNANCE" \
             --multisig "$MULTISIG" --idl-governance "$IDL_GOVERNANCE" --idl-account "$IDL_ACCOUNT" --out pb/onchain.json
+
+      - name: Source changes since the deployed release
+        shell: bash
+        env:
+          PB: ${{ steps.tools.outputs.script }}
+          DEPLOYED_REF: ${{ inputs.deployed-ref }}
+        run: |
+          python3 -I "$PB" source-diff --workspace source --onchain pb/onchain.json --base="$DEPLOYED_REF" \
+            --repository "$GITHUB_REPOSITORY" --out pb/source-diff.json
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -410,8 +434,7 @@ jobs:
   plan:
     needs: [build, idl]
     runs-on: ubuntu-24.04
-    # with idl-account anchor the plan rehearses the IDL proposal and its abort: about 5 minutes together for a
-    # 300 KiB packed IDL measured locally, so 30 leaves room for a slower runner and the image pull
+    # the IDL rehearsals took about 5 minutes for a 300 KiB packed IDL (README)
     timeout-minutes: 30
     outputs:
       built-hash: ${{ steps.plan.outputs.built-hash }}
@@ -423,8 +446,7 @@ jobs:
       DRY_RUN: ${{ inputs.dry-run }}
       RPC_URL: ${{ inputs.rpc-url }}
       CU_PRICE: ${{ inputs.compute-unit-price }}
-      # with idl-account anchor and a changed IDL, the plan executes the IDL proposal and its abort against the
-      # build on local validators from this image
+      # the local validators of the IDL rehearsals (idl-account anchor)
       CLI_IMAGE: ${{ inputs.cli-image }}
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -483,7 +505,7 @@ jobs:
           python3 -I "$PB" plan --rpc "$RPC_URL" --onchain pb/onchain.json --so pb/program.so --idl pb/idl.json \
             --proposer "$PROPOSER" --refund-to "$REFUND_TO" --compute-unit-price "$CU_PRICE" \
             --settings pb/settings.json --repository "$GITHUB_REPOSITORY" "${vb[@]}" --probe-image "$CLI_IMAGE" \
-            --out pb/plan.json
+            --executor "$EXECUTOR" --out pb/plan.json
 
       - name: Report
         shell: bash
@@ -493,8 +515,9 @@ jobs:
           args=()
           [[ "$DRY_RUN" == "true" ]] && args+=(--dry-run)
           python3 -I "$PB" report --stage build "${args[@]}" --idl-compare pb/idl-compare.json \
-            --settings pb/settings.json --plan pb/plan.json --onchain pb/onchain.json --refund-to "$REFUND_TO" \
-            --executor "$EXECUTOR" --repository "$GITHUB_REPOSITORY" --out pb/build-report.md
+            --source-diff pb/source-diff.json --settings pb/settings.json --plan pb/plan.json \
+            --onchain pb/onchain.json --refund-to "$REFUND_TO" --executor "$EXECUTOR" \
+            --repository "$GITHUB_REPOSITORY" --out pb/build-report.md
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -503,8 +526,7 @@ jobs:
           if-no-files-found: error
           retention-days: 90
 
-  # write: buffers written and verified, still the proposer's. handoff (proceed) or refund (stop) follows,
-  # each behind the approval of its own environment, so the approval names the step.
+  # buffers written and verified, still the proposer's; handoff or refund follows, each behind its own environment
   write:
     needs: plan
     if: ${{ !inputs.dry-run }}
@@ -537,8 +559,7 @@ jobs:
           name: program-buffer-build
           path: pb
 
-      # Only a run whose resolved idl-account (input or settings file) is anchor writes Anchor IDL buffers. The
-      # cleanup scans the program for them only then, never a governance program's possibly many accounts.
+      # only a resolved idl-account anchor writes Anchor IDL buffers, so only then the cleanup scans the program
       - name: Where Anchor IDL buffers can be
         id: anchor-idl
         shell: bash
@@ -575,9 +596,7 @@ jobs:
           set -euo pipefail
           solana-keygen new --no-bip39-passphrase --silent --force -o "$RUNNER_TEMP/buffer.json"
           echo "buffer=$(solana-keygen pubkey "$RUNNER_TEMP/buffer.json")" >> "$GITHUB_OUTPUT"
-          # A retry with the same buffer keypair resumes: the CLI writes only the chunks that differ and pays no
-          # rent again. It covers RPC hiccups such as a load-balanced node answering getFeeForMessage with null
-          # for a fresh blockhash, which the CLI reports as "Invalid blockhash" before sending anything.
+          # a retry with the same buffer keypair resumes, writing only the chunks that differ (README)
           for attempt in 1 2 3; do
             if solana program write-buffer pb/program.so --buffer "$RUNNER_TEMP/buffer.json" \
               -u "$RPC_URL" -k "$RUNNER_TEMP/proposer.json" \
@@ -630,7 +649,7 @@ jobs:
             --program-buffer "$BUFFER" --idl-buffer "$IDL_BUFFER" --refund-to "$REFUND_TO" --executor "$EXECUTOR" \
             --governance "$GOVERNANCE" --repository "$GITHUB_REPOSITORY" --run-url "$run_url" --out-dir review "${vb[@]}"
           python3 -I "$PB" report --stage review --idl-compare pb/idl-compare.json \
-            --settings pb/settings.json --plan pb/plan.json \
+            --source-diff pb/source-diff.json --settings pb/settings.json --plan pb/plan.json \
             --onchain pb/onchain.json --program-buffer "$BUFFER" --idl-buffer "$IDL_BUFFER" --refund-to "$REFUND_TO" \
             --executor "$EXECUTOR" --repository "$GITHUB_REPOSITORY" --out-dir review --out review/REVIEW.md
           cp pb/idl.json review/ 2>/dev/null || true
@@ -708,8 +727,7 @@ jobs:
           KEYPAIR: ${{ secrets.PROGRAM_BUFFER_KEYPAIR }}
         run: python3 -I "$PB" load-key --proposer "$PROPOSER" --out "$RUNNER_TEMP/proposer.json"
 
-      # From here the authority can move, so refund must not run. Until here nothing moved: a rejected
-      # approval or a key that does not load leaves started unset, and refund runs.
+      # from here the buffers can move, so refund must not run; until here nothing moved
       - id: started
         shell: bash
         run: echo "started=true" >> "$GITHUB_OUTPUT"
@@ -731,7 +749,8 @@ jobs:
           vb=(); if [[ "$VERIFIED_BUILD" == true ]]; then vb=(--verified-build); fi
           python3 -I "$PB" handoff --rpc "$RPC_URL" --keypair "$RUNNER_TEMP/proposer.json" --plan pb/plan.json \
             --onchain pb/onchain.json --program-buffer "$BUFFER" --idl-buffer "$IDL_BUFFER" --idl pb/idl.json \
-            --settings pb/settings.json --repository "$GITHUB_REPOSITORY" --compute-unit-price "$CU_PRICE" "${vb[@]}"
+            --settings pb/settings.json --repository "$GITHUB_REPOSITORY" --compute-unit-price "$CU_PRICE" "${vb[@]}" \
+            --out pb/upgrade-check.txt
 
       - name: Proposal
         shell: bash
@@ -746,6 +765,7 @@ jobs:
             --program-buffer "$BUFFER" --idl-buffer "$IDL_BUFFER" --refund-to "$REFUND_TO" --executor "$EXECUTOR" \
             --governance "$GOVERNANCE" --repository "$GITHUB_REPOSITORY" --run-url "$run_url" --out-dir proposal "${vb[@]}"
           python3 -I "$PB" report --stage proposal --idl-compare pb/idl-compare.json \
+            --source-diff pb/source-diff.json --upgrade-check pb/upgrade-check.txt \
             --settings pb/settings.json --plan pb/plan.json \
             --onchain pb/onchain.json --program-buffer "$BUFFER" --idl-buffer "$IDL_BUFFER" --refund-to "$REFUND_TO" \
             --executor "$EXECUTOR" --repository "$GITHUB_REPOSITORY" --out-dir proposal --out proposal/REPORT.md

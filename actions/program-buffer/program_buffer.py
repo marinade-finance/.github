@@ -70,8 +70,7 @@ PM_DISC_BUFFER = 1
 PM_DISC_METADATA = 2
 PM_COMPRESSION_NAMES = {0: "none", 1: "gzip", 2: "zlib"}
 
-# Inactive: only the permissionless ExtendProgram, refused in CPI, so the proposer extends.
-# Active: only ExtendProgramChecked, signed by the upgrade authority, so the proposal extends.
+# inactive: the proposer extends (ExtendProgram, refused in CPI); active: the proposal does (ExtendProgramChecked)
 FEATURE_EXTEND_PROGRAM_CHECKED = "2oMRZEDWT2tqtYMofhmmfQ8SsjqUFzT6sYXppQDavxwz"
 FEATURE_PROGRAM = "Feature111111111111111111111111111111111111"
 # unless the account grows to the maximum size
@@ -86,12 +85,11 @@ BPF_WRITE_CHUNK = 1000
 LAMPORTS_PER_SIGNATURE = 5000
 COMPUTE_UNIT_LIMIT = 200_000
 FEE_MARGIN_LAMPORTS = 10_000_000
-# `solana program write-buffer` refuses to start unless the payer holds the buffer rent plus the fee of every
-# message priced at the maximum compute unit limit (it sets the real limit later, by simulation), with at most
-# about 960 bytes per message
+# `solana program write-buffer` first checks the payer holds the buffer rent and every write's fee at max CU
 CLI_CHECK_CU_LIMIT = 1_400_000
 CLI_CHECK_WRITE_CHUNK = 900
 LAMPORTS_PER_SOL = 1_000_000_000
+MAINNET_RPC = "https://api.mainnet-beta.solana.com"
 
 
 class Failure(Exception):
@@ -205,8 +203,7 @@ def sol(lamports: int) -> str:
 
 
 
-# Methods whose config takes minContextSlot: after a confirmed transaction, a load-balanced RPC must not
-# answer from a node that has not reached its slot (-32016 is retried below).
+# read at least at the job's last confirmed slot, so a lagging node behind a load balancer answers -32016 (retried)
 MIN_CONTEXT_SLOT_METHODS = {"getAccountInfo", "getBalance", "getEpochInfo", "getLatestBlockhash",
                             "getProgramAccounts", "getMultipleAccounts", "sendTransaction", "simulateTransaction"}
 
@@ -380,8 +377,7 @@ def ix_anchor_idl_close(program: str, authority: str, destination: str) -> Ix:
               f"Anchor IdlCloseAccount {idl} of {program}, lamports to {destination}")
 
 
-# Anchor's built-in IDL instructions on IDL buffers (accounts owned by the program, laid out as its IDL
-# account) and on the IDL account itself.
+# Anchor's built-in IDL instructions, on IDL buffers (program-owned, laid out as the IDL account) and the IDL account
 
 
 def anchor_idl_empty_buffer(buffer: str, program: str) -> str:
@@ -440,6 +436,19 @@ def ix_otter_verify(program: str, uploader: str, exists: bool, version: str, git
     return Ix(OTTER_VERIFY, accounts, data,
               f"otter-verify {'update' if exists else 'initialize'} the verified-build record of {program}: "
               f"{git_url} at {commit}, solana-verify {version} {shlex.join(args)}")
+
+
+def parse_verified_build_record(data: bytes) -> dict | None:
+    """The version, git_url and commit of an otter-verify record, after its discriminator, program and signer."""
+    offset, out = 72, {}
+    try:
+        for key in ("version", "git_url", "commit"):
+            (n,) = struct.unpack_from("<I", data, offset)
+            out[key] = data[offset + 4:offset + 4 + n].decode()
+            offset += 4 + n
+    except (struct.error, UnicodeDecodeError):
+        return None
+    return out
 
 
 def ix_bpf_set_buffer_authority(buffer: str, authority: str, new_authority: str) -> Ix:
@@ -888,6 +897,17 @@ def read_pm_account(rpc: Rpc, address: str, prefunded_ok: bool = False) -> dict 
     return out
 
 
+def pm_idl_blocked(address: str, program: str, entry: dict | None) -> str | None:
+    """Why the canonical IDL address holds nothing the proposal can create or update, or None."""
+    if entry is None or entry["discriminator"] == PM_DISC_METADATA:
+        return None
+    what = ("a buffer, left by an unfinished program-metadata write" if entry["discriminator"] == PM_DISC_BUFFER
+            else f"an account of discriminator {entry['discriminator']}")
+    return (f"the Program Metadata IDL address {address} of {program} holds {what}, not the IDL: close it with "
+            f"`npx @solana-program/program-metadata close idl {program}`, signed by the upgrade authority (through "
+            "a proposal when that is a treasury), then start a new run")
+
+
 def unpack_pm_content(entry: dict) -> bytes:
     if entry["compression"] == PM_COMPRESSION_ZLIB:
         return zlib.decompress(entry["data"])
@@ -902,15 +922,8 @@ def read_governance(rpc: Rpc, governance: str) -> dict:
         raise Failure(f"governance {governance} does not exist")
     data = account["data"]
     realm = b58encode(data[1:33])
-    info = {"governance": governance, "governance_program": account["owner"], "realm": realm,
+    return {"governance": governance, "governance_program": account["owner"], "realm": realm,
             "native_treasury": native_treasury_address(governance, account["owner"])}
-    realm_account = rpc.account(realm)
-    if realm_account is not None:
-        rd = realm_account["data"]
-        # RealmV2: type, community mint, config {u8, u8, [u8;6], u64, enum(u8,u64), Option<Pubkey>}
-        offset = 1 + 32 + 1 + 1 + 6 + 8 + 1 + 8
-        info["council_mint"] = b58encode(rd[offset + 1:offset + 33]) if rd[offset] == 1 else None
-    return info
 
 
 def parse_anchor_idl(account: dict, address: str) -> dict:
@@ -1003,8 +1016,12 @@ def pack_idl(idl_bytes: bytes) -> bytes:
     return zlib.compress(idl_bytes, 9)
 
 
+def _canonical(value) -> str:
+    return json.dumps(value, sort_keys=True, separators=(",", ":"))
+
+
 def canonical_json(raw: bytes) -> str:
-    return hashlib.sha256(json.dumps(json.loads(raw), sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+    return hashlib.sha256(_canonical(json.loads(raw)).encode()).hexdigest()
 
 
 
@@ -1231,10 +1248,6 @@ IDL_SECTIONS = ("instructions", "accounts", "types", "events", "errors", "consta
 DIFF_LINES_SHOWN = 300
 
 
-def _canonical(value) -> str:
-    return json.dumps(value, sort_keys=True, separators=(",", ":"))
-
-
 def idl_changes(old: dict, new: dict) -> dict:
     """What differs, by section and entry name, plus the other top-level keys that differ."""
     changes = {}
@@ -1295,7 +1308,11 @@ def cmd_idl_compare(args):
         content = (anchor_idl_content(parse_anchor_idl(account, address))
                    if account is not None and account["owner"] == args.program else None)
     else:
-        entry = read_pm_account(Rpc(args.rpc), canonical_metadata_address(args.program), prefunded_ok=True)
+        address = canonical_metadata_address(args.program)
+        entry = read_pm_account(Rpc(args.rpc), address, prefunded_ok=True)
+        blocked = pm_idl_blocked(address, args.program, entry)
+        if blocked:
+            raise Failure(blocked)
         content = None if entry is None else unpack_pm_content(entry)
     if content is None:
         result["onchain"] = {"missing": True}
@@ -1305,8 +1322,65 @@ def cmd_idl_compare(args):
     log(json.dumps(result, indent=2))
 
 
-def annotate(level: str, message: str):
-    print(f"::{level} title=IDL::{message}" if os.environ.get("GITHUB_ACTIONS") else f"{level}: {message}",
+SOURCE_COMMITS_SHOWN = 50
+SOURCE_STAT_SHOWN = 100
+
+
+def cmd_source_diff(args):
+    """The commits and files from the deployed release to the built commit: --base, else the commit of the
+    verified-build record on chain when it names this repository."""
+    record = (read_json(args.onchain).get("verified_build") or {}).get("record") or {}
+    base, origin = args.base, "deployed-ref"
+    url = f"https://github.com/{args.repository}".lower()
+    if not base and record.get("git_url", "").lower().removesuffix(".git") == url:
+        base, origin = record.get("commit", ""), "the verified-build record's commit"
+    if not base:
+        log("no deployed-ref, and no verified-build record of this repository: no source changes listed")
+        return
+    git = ["git", "-C", args.workspace]
+    found = subprocess.run([*git, "rev-parse", "--verify", "--quiet", f"{base}^{{commit}}"], capture_output=True,
+                           text=True, check=False)
+    if base.startswith("-") or found.returncode:
+        message = f"{origin} {base!r} is not a commit of the built repository"
+        if args.base:
+            raise Failure(message)
+        annotate("warning", f"{message}: no source changes listed", "Source changes")
+        return
+
+    def out(*argv: str) -> str:
+        return subprocess.run([*git, *argv], check=True, capture_output=True, text=True).stdout
+
+    start, head = found.stdout.strip(), out("rev-parse", "HEAD").strip()
+    ancestor = subprocess.run([*git, "merge-base", "--is-ancestor", start, head], check=False).returncode == 0
+    write_json(args.out, {"base": base, "origin": origin, "from": start, "to": head, "ancestor": ancestor,
+                          "commits": out("log", "--format=%h %s", f"{start}..{head}").splitlines(),
+                          "stat": out("diff", "--stat=100", start, head).splitlines()})
+    log(f"source changes from {base} ({start}) to {head} written to {args.out}")
+
+
+def source_changes_lines(diff: dict, repository: str) -> list[str]:
+    def text(rows: list[str], shown: int) -> list[str]:
+        rows = [r.replace("```", "'''") for r in rows]
+        more = [f"... {len(rows) - shown} more"] if len(rows) > shown else []
+        return ["```text", *rows[:shown], *more, "```"]
+
+    compare = f"https://github.com/{repository}/compare/{diff['from']}...{diff['to']}"
+    lines = ["## Source changes", "",
+             (f"From `{diff['base']}` ({diff['origin']}, `{diff['from'][:7]}`) to the built `{diff['to'][:7]}`: "
+              f"{len(diff['commits'])} commit(s), [compare]({compare}). Nothing checks that it built to the "
+              "deployed hash."), ""]
+    if not diff["ancestor"]:
+        lines += ["It is not an ancestor of the built commit: these are the built commit's commits it lacks.", ""]
+    if diff["commits"]:
+        lines += text(diff["commits"], SOURCE_COMMITS_SHOWN) + [""]
+    if diff["stat"]:
+        # the last line is the summary, kept however many files changed
+        lines += text(diff["stat"][:-1], SOURCE_STAT_SHOWN)[:-1] + [diff["stat"][-1], "```", ""]
+    return lines
+
+
+def annotate(level: str, message: str, title: str = "IDL"):
+    print(f"::{level} title={title}::{message}" if os.environ.get("GITHUB_ACTIONS") else f"{level}: {message}",
           file=sys.stderr)
 
 
@@ -1398,12 +1472,19 @@ def cmd_onchain(args):
                                    "canonical_json_sha256": canonical_json(anchor_idl_content(entry))})
     record = otter_verify_address(args.program, info["signer"])
     signer_account = rpc.account(info["signer"])
-    info["verified_build"] = {"address": record, "exists": rpc.account(record) is not None,
+    record_account = rpc.account(record)
+    info["verified_build"] = {"address": record, "exists": record_account is not None,
                               "uploader_is_system": signer_account is None or signer_account["owner"] == SYSTEM_PROGRAM}
+    if record_account is not None and record_account["owner"] == OTTER_VERIFY:
+        info["verified_build"]["record"] = parse_verified_build_record(record_account["data"])
     metadata = canonical_metadata_address(args.program)
     entry = read_pm_account(rpc, metadata, prefunded_ok=True)
     info["idl"] = {"address": metadata, "exists": entry is not None}
-    if entry is not None:
+    blocked = pm_idl_blocked(metadata, args.program, entry)
+    if blocked:
+        # refused by the plan only when the IDL goes there
+        info["idl"]["blocked"] = blocked
+    elif entry is not None:
         content = unpack_pm_content(entry)
         info["idl"].update({"size": entry["size"], "data_length": len(entry["data"]),
                             "lamports": entry["lamports"],
@@ -1469,13 +1550,10 @@ def verified_build_funding(rpc: Rpc, onchain: dict, record: Ix) -> int:
     return rent_topup(rpc.balance(onchain["signer"]), need, rpc.rent(0)) if need else 0
 
 
-# Anchor's legacy IDL handlers: those the write job and the cleanup run on the deployed program, and those the
-# IDL proposal and its abort run on the build. Anchor 1.0 removed them (it answers InstructionFallbackNotFound,
-# 101), and a `no-idl` build has none: the IDL buffers and proposal of such a program cannot execute.
+# Anchor's legacy IDL handlers (absent from Anchor 1.0 and no-idl builds) run by the deployed program and by the build
 ANCHOR_IDL_HANDLERS_BEFORE = ("IdlCreateBuffer", "IdlWrite", "IdlSetAuthority", "IdlCloseAccount")
 ANCHOR_IDL_HANDLERS_AFTER = ("IdlSetBuffer", "IdlResizeAccount", "IdlCloseAccount")
-# What Anchor 0.27 to 0.31 return when the handler itself runs on the probe's accounts below (checked on both,
-# on a test validator and on mainnet)
+# what Anchor 0.27 to 0.31 return when the handler itself runs on the probe's accounts below
 ANCHOR_ACCOUNT_NOT_INITIALIZED = 3012
 ANCHOR_CONSTRAINT_ZERO = 2013
 LOCAL_VALIDATOR_START_SECONDS = 90
@@ -1770,8 +1848,18 @@ def anchor_idl_plan(rpc: Rpc, onchain: dict, raw: bytes, packed: bytes) -> tuple
 
 def cmd_plan(args):
     """Funding needed by the write job, from the built artifacts and the chain."""
-    rpc = Rpc(args.rpc)
     onchain = read_json(args.onchain)
+    settings = read_json(args.settings) if args.settings else {}
+    # what the write job's proposal refuses, refused here first, so that a dry run fails rather than a funded write
+    close_anchor_idl_ix(onchain, settings)
+    if onchain.get("multisig") and args.executor:
+        check_executor(onchain, args.executor)
+    record = None
+    if args.verified_build:
+        if not args.settings:
+            raise Failure("--verified-build needs --settings and --repository to build the record")
+        record = verified_build_ix(onchain, settings, args.repository)
+    rpc = Rpc(args.rpc)
     code = Path(args.so).read_bytes()
     built_hash = executable_hash(code)
     costs = {"program_buffer_rent": rpc.rent(BPF_BUFFER_HEADER + len(code))}
@@ -1796,6 +1884,8 @@ def cmd_plan(args):
         if onchain.get("multisig"):
             raise Failure("a multisig upgrade authority cannot sign the Program Metadata IDL's proposal, whose data "
                           "transaction holds several instructions: set idl-account = anchor, or idl = none")
+        if onchain["idl"].get("blocked"):
+            raise Failure(onchain["idl"]["blocked"])
         raw = Path(args.idl).read_bytes()
         packed = pack_idl(raw)
         idl = {"bytes": len(raw), "packed_bytes": len(packed), "sha256": hashlib.sha256(raw).hexdigest(),
@@ -1813,10 +1903,7 @@ def cmd_plan(args):
             if rent:
                 costs["idl_metadata_rent" if idl["mode"] == "create" else "idl_metadata_extra_rent"] = rent
             txs += 3 + -(-len(packed) // PM_WRITE_CHUNK)
-    if onchain.get("multisig") and args.verified_build:
-        if not args.settings:
-            raise Failure("--verified-build with a multisig needs --settings and --repository to size the record")
-        record = verified_build_ix(onchain, read_json(args.settings), args.repository)
+    if onchain.get("multisig") and record:
         funding = verified_build_funding(rpc, onchain, record)
         if funding:
             costs["verified_build_record_rent"] = funding
@@ -1911,8 +1998,7 @@ def write_anchor_idl_buffers(rpc: Rpc, payer: Keypair, buffer: Keypair, program:
         ixs += [ix_create_account_with_seed(payer.pubkey, buffer.pubkey, ANCHOR_IDL_EMPTY_SEED,
                                             rpc.rent(ANCHOR_IDL_HEADER), ANCHOR_IDL_HEADER, program),
                 ix_anchor_idl_create_buffer(program, empty, payer.pubkey)]
-    # Sent again only when the account says it did not land: a repeat would fail (the account exists) and
-    # fail the run.
+    # sent again only when the account reads absent: a repeat would fail on the existing account
     for _ in range(ANCHOR_IDL_SEND_ATTEMPTS):
         if rpc.account(buffer.pubkey) is not None:
             break
@@ -1925,8 +2011,7 @@ def write_anchor_idl_buffers(rpc: Rpc, payer: Keypair, buffer: Keypair, program:
     else:
         if rpc.account(buffer.pubkey) is None:
             raise Failure(f"Anchor IDL buffer {buffer.pubkey}: not created after {ANCHOR_IDL_SEND_ATTEMPTS} attempts")
-    # IdlWrite appends rather than writing at an offset (Program Metadata's Write takes one): the data_len on
-    # chain, read at the start and after a write that expired unconfirmed, decides whether a chunk is sent again
+    # IdlWrite appends, so the data_len on chain decides whether a chunk that expired unconfirmed is sent again
     sends: dict[int, int] = {}
     offset = None
     while True:
@@ -2055,48 +2140,95 @@ def check_idl_buffer(rpc: Rpc, address: str, packed: bytes, authority: str):
     log(f"IDL buffer {address}: content matches, authority {authority}")
 
 
+def simulate_upgrade(rpc: Rpc, plan: dict, program: dict, buffer: str, holder: str, authority: str) -> str:
+    """Upgrade from the buffer, simulated in one transaction with the handoff's SetAuthority, so that a build the
+    loader refuses fails here, before anything moves, instead of at execution after the vote."""
+    extend = plan.get("extend")
+    if extend and extend["mode"] == "proposal":
+        return ("not simulated: the proposal extends the program data first, and a program extended in a slot "
+                "cannot be upgraded in it")
+    ixs = [ix_bpf_set_buffer_authority(buffer, holder, authority),
+           ix_bpf_upgrade(plan["program"], buffer, plan.get("refund_to") or holder, authority)]
+    message, signers = compile_message(holder, ixs, SYSTEM_PROGRAM)
+    tx = _compact_u16(len(signers)) + bytes(64 * len(signers)) + message
+    # the loader refuses an upgrade in the slot of the program data's last change (a proposer extension)
+    rpc.saw_slot(program["last_deploy_slot"] + 1)
+    value = rpc.call("simulateTransaction", [base64.b64encode(tx).decode(), {
+        "encoding": "base64", "sigVerify": False, "replaceRecentBlockhash": True, "commitment": "confirmed"}])["value"]
+    if value["err"] is not None:
+        logs = "\n  ".join((value.get("logs") or [])[-12:])
+        raise Failure(f"the upgrade of {plan['program']} from buffer {buffer}, simulated as {authority}, fails with "
+                      f"{json.dumps(value['err'])}: the loader would refuse it at execution. Nothing was handed "
+                      f"off.\n  {logs}")
+    return f"simulated as `{authority}` with the buffer handed to it: the loader accepts it"
+
+
+def check_pm_idl_unchanged(rpc: Rpc, plan: dict, onchain: dict):
+    """The Program Metadata IDL as the plan sized the proposal's IDL transactions from it."""
+    idl = plan["idl"]
+    entry = read_pm_account(rpc, idl["metadata"], prefunded_ok=True)
+    blocked = pm_idl_blocked(idl["metadata"], plan["program"], entry)
+    if blocked:
+        raise Failure(blocked)
+    now = None if entry is None else {"size": entry["size"], "mutable": entry["mutable"]}
+    was = None if idl["mode"] == "create" else {"size": onchain["idl"]["size"], "mutable": True}
+    if now != was:
+        raise Failure(f"the Program Metadata IDL {idl['metadata']} changed since the plan: it reads {now}, the "
+                      f"proposal's IDL transactions are for {was}; start a new run")
+
+
 def cmd_handoff(args):
     """One transaction: the buffers to the upgrade authority (an Anchor IDL buffer to the IDL authority), the
-    rent the proposals' instructions need (IDL account, program data extension, verified-build record) prefunded."""
+    rent the proposals' instructions need prefunded. A re-run after it landed only checks."""
     rpc = Rpc(args.rpc)
     payer = Keypair.load(args.keypair)
     plan = read_json(args.plan)
     onchain = read_json(args.onchain)
     authority = onchain["signer"]
     current = check_upgrade_authority(rpc, plan["program"], authority)
-    ixs = [ix_bpf_set_buffer_authority(args.program_buffer, payer.pubkey, authority)]
-    if plan.get("extend") and plan["extend"]["mode"] == "proposal":
-        extend = extension_plan(rpc, current, plan["so_bytes"], checked=True)
-        if not extend or (extend["bytes"], extend["steps"]) != (plan["extend"]["bytes"], plan["extend"]["steps"]):
-            raise Failure(f"the program data changed since the plan: it now needs extension {extend}, the plan and "
-                          f"the proposal carry {plan['extend']}; start a new run")
-        if extend["rent"]:
-            ixs.append(ix_transfer(payer.pubkey, current["programdata"], extend["rent"]))
     idl = plan.get("idl")
-    anchor = bool(idl and idl.get("account") == "anchor")
-    if args.idl_buffer and idl and idl["mode"] != "unchanged" and anchor:
-        ixs += anchor_idl_handoff(rpc, payer.pubkey, plan, args.idl_buffer)
-    elif args.idl_buffer and idl and idl["mode"] != "unchanged":
-        ixs.append(ix_pm_set_authority(args.idl_buffer, payer.pubkey, authority))
-        prefund = max(0, rpc.rent(PM_HEADER + idl["packed_bytes"]) - rpc.balance(idl["metadata"]))
-        if prefund:
-            ixs.append(ix_transfer(payer.pubkey, idl["metadata"], prefund))
-    if onchain.get("multisig") and args.verified_build:
-        if not args.settings:
-            raise Failure("--verified-build with a multisig needs --settings and --repository to size the record")
-        record = verified_build_ix(onchain, read_json(args.settings), args.repository)
-        funding = verified_build_funding(rpc, onchain, record)
-        if funding:
-            ixs.append(ix_transfer(payer.pubkey, authority, funding))
-    send_and_confirm(rpc, payer, ixs, (), args.compute_unit_price, "hand buffers to the upgrade authority")
-    # the authorities can move while the transaction is in flight: the buffers then sit with keys that cannot
-    # use them, and only those keys can close them
+    idl_changed = bool(args.idl_buffer and idl and idl["mode"] != "unchanged")
+    anchor = idl_changed and idl.get("account") == "anchor"
+    held = read_bpf_buffer(rpc, args.program_buffer)
+    if held and held["authority"] == authority and held["hash"] == plan["built_hash"]:
+        # the transaction is atomic: a buffer that reads handed over means all of it landed
+        log(f"buffer {args.program_buffer} already belongs to {authority}: the handoff landed before; checking only")
+    else:
+        ixs = [ix_bpf_set_buffer_authority(args.program_buffer, payer.pubkey, authority)]
+        if plan.get("extend") and plan["extend"]["mode"] == "proposal":
+            extend = extension_plan(rpc, current, plan["so_bytes"], checked=True)
+            if not extend or (extend["bytes"], extend["steps"]) != (plan["extend"]["bytes"], plan["extend"]["steps"]):
+                raise Failure(f"the program data changed since the plan: it now needs extension {extend}, the plan "
+                              f"and the proposal carry {plan['extend']}; start a new run")
+            if extend["rent"]:
+                ixs.append(ix_transfer(payer.pubkey, current["programdata"], extend["rent"]))
+        if anchor:
+            ixs += anchor_idl_handoff(rpc, payer.pubkey, plan, args.idl_buffer)
+        elif idl_changed:
+            check_pm_idl_unchanged(rpc, plan, onchain)
+            ixs.append(ix_pm_set_authority(args.idl_buffer, payer.pubkey, authority))
+            prefund = max(0, rpc.rent(PM_HEADER + idl["packed_bytes"]) - rpc.balance(idl["metadata"]))
+            if prefund:
+                ixs.append(ix_transfer(payer.pubkey, idl["metadata"], prefund))
+        if onchain.get("multisig") and args.verified_build:
+            if not args.settings:
+                raise Failure("--verified-build with a multisig needs --settings and --repository to size the record")
+            record = verified_build_ix(onchain, read_json(args.settings), args.repository)
+            funding = verified_build_funding(rpc, onchain, record)
+            if funding:
+                ixs.append(ix_transfer(payer.pubkey, authority, funding))
+        simulated = simulate_upgrade(rpc, plan, current, args.program_buffer, payer.pubkey, authority)
+        log(f"upgrade {simulated}")
+        if args.out:
+            Path(args.out).write_text(simulated + "\n")
+        send_and_confirm(rpc, payer, ixs, (), args.compute_unit_price, "hand buffers to the upgrade authority")
+    # an authority that moved while the transaction was in flight holds buffers it cannot use; only it can close them
     after = read_program(rpc, plan["program"])
     if after["authority"] != authority:
         raise Failure(f"the upgrade authority of {plan['program']} changed to {after['authority']} during the "
                       f"handoff: the buffer {args.program_buffer} is now held by {authority}, which can no longer "
                       f"upgrade; close it through {authority} (the abort) and restart the proposal with a new run")
-    if args.idl_buffer and idl and idl["mode"] != "unchanged" and anchor:
+    if anchor:
         account = rpc.account(idl["address"])
         if account is None or account["owner"] != plan["program"]:
             aborts = ("the abort entries of multisig.json" if onchain.get("multisig") else "abort.yaml")
@@ -2113,13 +2245,13 @@ def cmd_handoff(args):
     buffer = read_bpf_buffer(rpc, args.program_buffer)
     if buffer is None or buffer["authority"] != authority or buffer["hash"] != plan["built_hash"]:
         raise Failure(f"after the handoff buffer {args.program_buffer} reads {buffer}")
-    if args.idl_buffer and idl and idl["mode"] != "unchanged" and anchor:
+    if anchor:
         packed = pack_idl(Path(args.idl).read_bytes())
         check_anchor_idl_buffer(rpc, plan["program"], args.idl_buffer, packed, idl["authority"])
         if idl.get("resize"):
             check_anchor_idl_buffer(rpc, plan["program"], anchor_idl_empty_buffer(args.idl_buffer, plan["program"]),
                                     b"", idl["authority"])
-    elif args.idl_buffer and idl and idl["mode"] != "unchanged":
+    elif idl_changed:
         check_idl_buffer(rpc, args.idl_buffer, pack_idl(Path(args.idl).read_bytes()), authority)
     log(f"handed off to {authority}")
 
@@ -2158,9 +2290,7 @@ def cmd_load_key(args):
                       "`secrets: inherit` from the caller") from None
     if key.pubkey != args.proposer:
         raise Failure(f"PROGRAM_BUFFER_KEYPAIR is {key.pubkey}, the caller names proposer {args.proposer}")
-    fd = os.open(args.out, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w") as f:
-        json.dump(list(key.secret64), f)
+    key.save(args.out)
     log(f"proposer key {key.pubkey} loaded")
 
 
@@ -2238,8 +2368,7 @@ def cmd_sweep(args):
         except Failure as e:
             log(f"cannot list the Anchor IDL buffers of {args.program}, so one may be open: {e}")
             unknown = True
-    # while a buffer is (or may be) still open, keep the fees of the Program buffer close run that closes it
-    # an account left with lamports must stay rent exempt
+    # while a buffer may be open, keep a rent-exempt balance for the fees of the Program buffer close that closes it
     reserve = rpc.rent(0) + CLOSE_FEE_RESERVE if open_buffers or unknown else 0
     if reserve:
         log(f"{len(open_buffers)} buffer(s) still open; keeping {sol(reserve)} SOL for Program buffer close")
@@ -2267,8 +2396,7 @@ def proposal_transactions(plan: dict, onchain: dict, program_buffer: str, idl_bu
                           refund_to: str, verified_build: Ix | None = None,
                           close_anchor_idl: Ix | None = None) -> tuple[list[list[Ix]], list[list[Ix]]]:
     """The proposal's transactions, and the abort proposal that closes the buffers instead."""
-    # Each transaction grows an account by at most CPI_GROWTH_LIMIT; sizing comes first. The listed
-    # order is required: a transaction whose prerequisites are not in place yet fails.
+    # in execution order, each growing an account by at most CPI_GROWTH_LIMIT
     program = onchain["program"]
     programdata = onchain["programdata"]
     authority = onchain["signer"]
@@ -2382,6 +2510,27 @@ def executor_bound(ix: Ix, executor: str) -> Ix:
     return Ix(ix.program, (*ix.accounts, signer(executor)), ix.data, f"{ix.label}; executor {executor} co-signs")
 
 
+def check_executor(onchain: dict, executor: str):
+    if not is_pubkey(executor) or executor in (onchain["signer"], onchain["multisig"]["multisig"]):
+        raise Failure(f"executor {executor!r} must be a public key other than the multisig and its signer")
+
+
+def close_anchor_idl_ix(onchain: dict, settings: dict) -> Ix | None:
+    """With close-anchor-idl: the close of the program's legacy Anchor IDL account, None when it has none."""
+    if settings.get("close-anchor-idl") != "true":
+        return None
+    anchor = onchain.get("anchor_idl") or {}
+    if onchain.get("multisig"):
+        raise Failure("close-anchor-idl is not supported with a multisig upgrade authority")
+    if not anchor.get("exists"):
+        log(f"close-anchor-idl: {onchain['program']} has no Anchor IDL account; nothing to close")
+        return None
+    if anchor.get("authority") != onchain["signer"]:
+        raise Failure(f"close-anchor-idl: the Anchor IDL account {anchor['address']} belongs to "
+                      f"{anchor.get('authority')}, not the upgrade authority {onchain['signer']}")
+    return ix_anchor_idl_close(onchain["program"], onchain["signer"], onchain["signer"])
+
+
 def multisig_artifact(plan: dict, onchain: dict, program_buffer: str, refund_to: str, executor: str,
                       verified_build: Ix | None) -> dict:
     """multisig.json: one instruction per multisig transaction, in execution order, as the repository's multisig
@@ -2389,8 +2538,7 @@ def multisig_artifact(plan: dict, onchain: dict, program_buffer: str, refund_to:
     in it executes without E's signature."""
     ms = onchain["multisig"]
     program, authority = onchain["program"], onchain["signer"]
-    if not is_pubkey(executor) or executor in (authority, ms["multisig"]):
-        raise Failure(f"executor {executor!r} must be a public key other than the multisig and its signer")
+    check_executor(onchain, executor)
 
     def entry(name: str, ix: Ix) -> dict:
         return multisig_entry(name, executor_bound(ix, executor))
@@ -2421,18 +2569,7 @@ def cmd_proposal(args):
         raise Failure(f"refund-to {args.refund_to!r} is not a public key")
     multisig = onchain.get("multisig")
     record = verified_build_ix(onchain, settings, args.repository) if args.verified_build else None
-    close_idl = None
-    if settings.get("close-anchor-idl") == "true":
-        anchor = onchain.get("anchor_idl") or {}
-        if multisig:
-            raise Failure("close-anchor-idl is not supported with a multisig upgrade authority")
-        if not anchor.get("exists"):
-            log(f"close-anchor-idl: {onchain['program']} has no Anchor IDL account; nothing to close")
-        elif anchor.get("authority") != onchain["signer"]:
-            raise Failure(f"close-anchor-idl: the Anchor IDL account {anchor['address']} belongs to "
-                          f"{anchor.get('authority')}, not the upgrade authority {onchain['signer']}")
-        else:
-            close_idl = ix_anchor_idl_close(onchain["program"], onchain["signer"], onchain["signer"])
+    close_idl = close_anchor_idl_ix(onchain, settings)
     idl = plan.get("idl") or {}
     anchor_idl = idl.get("account") == "anchor" and idl.get("mode") != "unchanged" and args.idl_buffer
     out = Path(args.out_dir)
@@ -2482,7 +2619,7 @@ def verification_section(settings: dict, plan: dict, args, program_buffer: str |
     repo_url = f"https://github.com/{args.repository}"
     name = settings["library-name"]
     build_cmd = shlex.join(pinned_build_argv(settings))
-    rpc = "https://api.mainnet-beta.solana.com"
+    rpc = MAINNET_RPC
     lines = [
         "## Verify it yourself",
         "",
@@ -2565,7 +2702,34 @@ def verification_section(settings: dict, plan: dict, args, program_buffer: str |
                 ".encode()).hexdigest())'",
             ]
         lines += [f"# expect {idl['canonical_json_sha256']}", "```"]
+    if program_buffer:
+        lines += after_execution_lines(plan, program_buffer, idl_buffer)
     return lines
+
+
+def after_execution_lines(plan: dict, program_buffer: str, idl_buffer: str | None) -> list[str]:
+    """What the chain reads once the proposal (and the IDL proposal) executed."""
+    rpc = MAINNET_RPC
+    lines = ["", "### After execution", "", "```bash",
+             f"solana-verify get-program-hash -u {rpc} {plan['program']}",
+             f"# expect {plan['built_hash']}, the build (before: {plan['deployed_hash']})",
+             f"solana account -u {rpc} {program_buffer}",
+             "# expect an AccountNotFound error: the upgrade consumed the buffer"]
+    idl = plan.get("idl")
+    if idl and idl_buffer and idl["mode"] != "unchanged":
+        if idl.get("account") == "anchor":
+            address, start, length = idl["address"], "44", "b[40:44]"
+        else:
+            address, start, length = idl["metadata"], "96", "b[87:91]"
+        lines += [
+            f"solana account -u {rpc} {address} --output-file idl-onchain.bin",
+            ("python3 -c 'import hashlib,json,zlib; b=open(\"idl-onchain.bin\",\"rb\").read(); "
+             f"d=json.loads(zlib.decompress(b[{start}:{start}+int.from_bytes({length},\"little\")])); "
+             "print(hashlib.sha256(json.dumps(d,sort_keys=True,separators=(\",\",\":\")).encode()).hexdigest())'"),
+            f"# expect {idl['canonical_json_sha256']}, the IDL above"
+            + (" (once the IDL proposal executed)" if idl.get("account") == "anchor" else ""),
+        ]
+    return lines + ["```"]
 
 
 def pinned_script_line() -> str:
@@ -2588,9 +2752,9 @@ def proposal_section(payloads: dict, gov: dict, refund_to: str, review: bool, pr
         "(`develop`; `pnpm install && pnpm build`):",
         "",
         "```bash",
-        f"pnpm cli -u https://api.mainnet-beta.solana.com -k usb://ledger proposal create-batch {manifest_name}",
-        "pnpm cli -u https://api.mainnet-beta.solana.com proposal show <PROPOSAL>",
-        "pnpm cli -u https://api.mainnet-beta.solana.com -k usb://ledger proposal sign-off <PROPOSAL>",
+        f"pnpm cli -u {MAINNET_RPC} -k usb://ledger proposal create-batch {manifest_name}",
+        f"pnpm cli -u {MAINNET_RPC} proposal show <PROPOSAL>",
+        f"pnpm cli -u {MAINNET_RPC} -k usb://ledger proposal sign-off <PROPOSAL>",
         "```",
         "",
         "Execute the transactions in order. A single-instruction one also fits [Realms]"
@@ -2848,8 +3012,12 @@ def cmd_report(args):
                   "in the proposal, by the deployed program, rent to the upgrade authority. From then on "
                   "`anchor idl fetch` finds nothing; the IDL is read with "
                   f"`npx @solana-program/program-metadata fetch idl {plan['program']}`.", ""]
+    if args.upgrade_check and Path(args.upgrade_check).is_file():
+        lines += [f"Upgrade {Path(args.upgrade_check).read_text().strip()}.", ""]
     if args.idl_compare and Path(args.idl_compare).is_file():
         lines += idl_comparison_section(read_json(args.idl_compare), Path(args.idl_compare).parent)
+    if args.source_diff and Path(args.source_diff).is_file():
+        lines += source_changes_lines(read_json(args.source_diff), args.repository)
     top = lines.index("| Setting | Value | From |")
     action: list[str] = []
     if args.stage == "build":
@@ -3075,6 +3243,13 @@ def main(argv=None):
     c.add_argument("--idl", required=True)
     c.add_argument("--out-dir", required=True)
 
+    c = command("source-diff", cmd_source_diff)
+    c.add_argument("--workspace", required=True)
+    c.add_argument("--onchain", required=True, help="its verified-build record's commit, when --base is empty")
+    c.add_argument("--base", default="", help="deployed-ref: the commit or tag of the deployed release")
+    c.add_argument("--repository", required=True)
+    c.add_argument("--out", required=True)
+
     c = command("onchain", cmd_onchain, rpc=True)
     c.add_argument("--program", required=True)
     c.add_argument("--governance", default="")
@@ -3098,6 +3273,7 @@ def main(argv=None):
     c.add_argument("--repository", default="")
     c.add_argument("--probe-image", default="", help="with idl-account anchor: the image of the local validator "
                                                      "that checks the build's IDL instructions")
+    c.add_argument("--executor", default="", help="with a multisig: refused when it is the multisig or its signer")
     c.add_argument("--out", required=True)
 
     c = command("check-funds", cmd_check_funds, rpc=True)
@@ -3131,6 +3307,7 @@ def main(argv=None):
     c.add_argument("--verified-build", action="store_true", help="with a multisig: fund the record's rent")
     c.add_argument("--settings", default="")
     c.add_argument("--repository", default="")
+    c.add_argument("--out", default="", help="where the upgrade simulation's result goes")
 
     c = command("load-key", cmd_load_key)
     c.add_argument("--proposer", required=True)
@@ -3163,6 +3340,8 @@ def main(argv=None):
     c = command("report", cmd_report)
     c.add_argument("--stage", choices=("build", "review", "proposal"), required=True)
     c.add_argument("--idl-compare", default="")
+    c.add_argument("--source-diff", default="")
+    c.add_argument("--upgrade-check", default="", help="the handoff's upgrade simulation result")
     c.add_argument("--dry-run", action="store_true")
     c.add_argument("--settings", required=True)
     c.add_argument("--plan", required=True)
@@ -3176,7 +3355,7 @@ def main(argv=None):
     c.add_argument("--out", default="")
 
     c = command("check-proposal", cmd_check_proposal)
-    c.add_argument("--rpc", default="https://api.mainnet-beta.solana.com")
+    c.add_argument("--rpc", default=MAINNET_RPC)
     c.add_argument("--proposal", required=True)
     c.add_argument("--governance", default="")
     c.add_argument("--governance-program", default=SPL_GOVERNANCE,
@@ -3185,7 +3364,7 @@ def main(argv=None):
     c.add_argument("--tx", action="append", default=[], help="one transaction: its base64s, comma-separated")
 
     c = command("check-multisig", cmd_check_multisig)
-    c.add_argument("--rpc", default="https://api.mainnet-beta.solana.com")
+    c.add_argument("--rpc", default=MAINNET_RPC)
     c.add_argument("--transaction", required=True, help="the multisig transaction account")
     c.add_argument("--multisig-json", default="", help="this run's multisig.json, with --name")
     c.add_argument("--name", default="", help="the entry, e.g. upgrade")
@@ -3193,7 +3372,7 @@ def main(argv=None):
     c.add_argument("--instruction", default="", help="the expected instruction, InstructionData base64")
 
     c = command("decode", cmd_decode)
-    c.add_argument("--rpc", default="https://api.mainnet-beta.solana.com")
+    c.add_argument("--rpc", default=MAINNET_RPC)
     c.add_argument("--account", default="", help="a ProposalTransaction account to decode")
     c.add_argument("base64", nargs="*")
 

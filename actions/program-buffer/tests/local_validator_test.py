@@ -301,8 +301,17 @@ class Scenario:
              "--program-buffer", program_buffer, "--idl-buffer", idl_buffer, "--refund-to", r, "--executor", executor,
              "--repository", "example/repo", "--out-dir", review_dir, "--out", self.path(f"{tag}-review.md"))
         tool("extend", "--rpc", RPC, "--keypair", self.path("proposer.json"), "--plan", plan, "--onchain", onchain)
-        tool("handoff", "--rpc", RPC, "--keypair", self.path("proposer.json"), "--plan", plan, "--onchain", onchain,
-             "--program-buffer", program_buffer, "--idl-buffer", idl_buffer, "--idl", idl or "", *record)
+        check = self.path(f"{tag}-upgrade-check.txt")
+        handoff = ["handoff", "--rpc", RPC, "--keypair", self.path("proposer.json"), "--plan", plan, "--onchain",
+                   onchain, "--program-buffer", program_buffer, "--idl-buffer", idl_buffer, "--idl", idl or "", *record]
+        tool(*handoff, "--out", check)
+        simulated = Path(check).read_text()
+        proposal_extends = (plan_data.get("extend") or {}).get("mode") == "proposal"
+        assert simulated.startswith("not simulated" if proposal_extends else "simulated as"), simulated
+        # a re-run after the handoff landed sends nothing and passes its checks
+        balance = self.rpc.balance(p)
+        tool(*handoff)
+        assert self.rpc.balance(p) == balance, "the re-run handoff sent a transaction"
         tool("verify-buffer", "--rpc", RPC, "--buffer", program_buffer, "--so", so, "--authority", authority)
         out_dir = self.path(f"{tag}-proposal")
         tool("proposal", "--plan", plan, "--onchain", onchain, "--settings", settings, "--program-buffer",
@@ -311,7 +320,9 @@ class Scenario:
         tool("report", "--stage", "proposal", "--settings", settings, "--plan", plan, "--onchain", onchain,
              "--program-buffer", program_buffer, "--idl-buffer", idl_buffer, "--refund-to", r, "--executor", executor,
              "--repository", "example/repo", "--out-dir", out_dir, "--out", self.path(f"{tag}-report.md"),
-             *(["--idl-compare", f"{compare_dir}/idl-compare.json"] if idl else []))
+             "--upgrade-check", check, *(["--idl-compare", f"{compare_dir}/idl-compare.json"] if idl else []))
+        report = Path(self.path(f"{tag}-report.md")).read_text()
+        assert f"Upgrade {simulated.strip()}." in report and "### After execution" in report, tag
         tool("sweep", "--rpc", RPC, "--keypair", self.path("proposer.json"), "--refund-to", r)
         assert self.rpc.balance(p) == 0, "the sweep leaves the proposer empty"
         out = Path(out_dir)
@@ -457,6 +468,19 @@ class HiddenWrite:
 
     def __exit__(self, *exc):
         pb.Rpc.call = self.real
+
+
+def junk_buffer(rpc: pb.Rpc, payer: pb.Keypair, size: int) -> str:
+    """A BPF loader buffer, authority `payer`, of `size` bytes that start like an ELF and are none."""
+    buffer = pb.Keypair.generate()
+    content = b"\x7fELF" + bytes(size - 4)
+    pb.send_and_confirm(rpc, payer, [
+        pb.ix_create_account(payer.pubkey, buffer.pubkey, rpc.rent(pb.BPF_BUFFER_HEADER + size),
+                             pb.BPF_BUFFER_HEADER + size, pb.BPF_LOADER_UPGRADEABLE),
+        pb.Ix(pb.BPF_LOADER_UPGRADEABLE, (pb.rw(buffer.pubkey), pb.ro(payer.pubkey)), struct.pack("<I", 0)),
+        pb.Ix(pb.BPF_LOADER_UPGRADEABLE, (pb.rw(buffer.pubkey), pb.signer(payer.pubkey)),
+              struct.pack("<IIQ", 1, 0, size) + content)], (buffer,), label="junk buffer")
+    return buffer.pubkey
 
 
 def big_idl(path: Path, entries: int, seed: str):
@@ -692,7 +716,7 @@ def multisig_scenarios(args, work: Path, rpc: pb.Rpc, keys: dict[str, pb.Keypair
             pb.cmd_handoff(argparse.Namespace(
                 rpc=RPC, keypair=str(work / "proposer.json"), plan=str(work / "n4-plan.json"),
                 onchain=str(work / "n4-onchain.json"), program_buffer=held, idl_buffer="", idl="",
-                compute_unit_price=0, verified_build=False, settings="", repository=""))
+                compute_unit_price=0, verified_build=False, settings="", repository="", out=""))
         raise AssertionError("the handoff missed the moved authority")
     except pb.Failure as e:
         assert f"changed to {refund} during the handoff: the buffer {held} is now held by {multisig.signer}" in str(e)
@@ -878,6 +902,20 @@ def run_suite(args, mainnet_like: bool):
         assert not pb.find_buffers(rpc, keys["proposer"].pubkey)
         assert rpc.balance(keys["proposer"].pubkey) == 0
 
+        # the handoff's upgrade simulation refuses a buffer the loader does not take, before anything moves
+        airdrop(rpc, keys["proposer"].pubkey, 5)
+        junk = junk_buffer(rpc, keys["proposer"], 512)
+        try:
+            pb.simulate_upgrade(rpc, {"program": program_a, "refund_to": refund}, pb.read_program(rpc, program_a),
+                                junk, keys["proposer"].pubkey, treasury)
+            raise AssertionError("the upgrade simulation accepted a buffer that is no program")
+        except pb.Failure as e:
+            assert "the loader would refuse it at execution" in str(e), e
+            print(f"[{label}] upgrade simulation refused a junk buffer: {str(e).splitlines()[0][:120]}")
+        assert pb.read_bpf_buffer(rpc, junk)["authority"] == keys["proposer"].pubkey, "nothing moved"
+        tool("close-buffers", "--rpc", RPC, "--keypair", str(work / "proposer.json"), "--refund-to", refund)
+        tool("sweep", "--rpc", RPC, "--keypair", str(work / "proposer.json"), "--refund-to", refund)
+
         airdrop(rpc, keys["voter"].pubkey, 5)
         multisig.rpc = rpc
         multisig_scenarios(args, work, rpc, keys, governance, multisig, program_n, label, mainnet_like)
@@ -959,6 +997,127 @@ def unit_tests():
     assert pb.read_json(str(workspace / "settings.json"))["multisig-tool"] == "scripts/multisig"
     shutil.rmtree(workspace)
     print("unit: multisig-tool refused without a multisig or its package.json, taken with both")
+
+    # the write job's proposal refusals, made by the plan first so that a dry run fails; no RPC is reached
+    work = Path(tempfile.mkdtemp(prefix="pb-unit-"))
+    ms, signer_key, prog, refund = (pb.Keypair.generate().pubkey for _ in range(4))
+    onchain = {"program": prog, "programdata": pb.programdata_address(prog), "signer": signer_key,
+               "hash": "0" * 64, "capacity": 1 << 20, "programdata_size": 1 << 20, "last_deploy_slot": 1,
+               "multisig": {"multisig": ms, "program": MULTISIG_PROGRAM, "signer": signer_key, "owners": [],
+                            "threshold": 1, "owner_set_seqno": 0},
+               "anchor_idl": {"address": pb.anchor_idl_address(prog), "exists": False},
+               "verified_build": {"address": pb.otter_verify_address(prog, signer_key), "exists": False,
+                                  "uploader_is_system": True},
+               "idl": {"address": pb.canonical_metadata_address(prog), "exists": False}}
+    unit_settings = {"commit": "0" * 40, "build-argv": ["true"], "solana-verify-version": "0.4.15",
+                     "library-name": "test_program", "idl": "none", "source": {}}
+    (work / "program.so").write_bytes(b"\0" * 64)
+
+    def cli(command: str, onchain_value: dict, settings_value: dict, *argv: str) -> subprocess.CompletedProcess:
+        pb.write_json(str(work / "onchain.json"), onchain_value)
+        pb.write_json(str(work / "settings.json"), settings_value)
+        common = {"plan": ["--rpc", "http://127.0.0.1:9", "--so", str(work / "program.so"), "--repository",
+                           "example/repo", "--out", str(work / "plan.json")],
+                  "proposal": ["--plan", str(work / "plan-in.json"), "--program-buffer", prog, "--refund-to", refund,
+                               "--repository", "example/repo", "--run-url", "https://example.invalid/run",
+                               "--out-dir", str(work / "proposal")]}[command]
+        return subprocess.run([sys.executable, "-I", TOOL, command, "--onchain", str(work / "onchain.json"),
+                               "--settings", str(work / "settings.json"), *common, *argv],
+                              text=True, capture_output=True, check=False)
+
+    def refused(result: subprocess.CompletedProcess, expected: str):
+        assert result.returncode and expected in result.stderr, result.stderr
+
+    for executor in (signer_key, ms):
+        refused(cli("plan", onchain, unit_settings, "--executor", executor),
+                "must be a public key other than the multisig and its signer")
+    refused(cli("plan", {**onchain, "verified_build": {**onchain["verified_build"], "uploader_is_system": False}},
+                unit_settings, "--verified-build"), "cannot pay the record's rent")
+    refused(cli("plan", onchain, {**unit_settings, "close-anchor-idl": "true"}),
+            "close-anchor-idl is not supported with a multisig upgrade authority")
+    pb.write_json(str(work / "plan-in.json"), {"program": prog, "built_hash": "0" * 64, "idl": None, "extend": None})
+    refused(cli("proposal", onchain, unit_settings), "--executor is required with a multisig upgrade authority")
+    for executor in (signer_key, ms):
+        try:
+            pb.multisig_artifact({"extend": None}, onchain, prog, refund, executor, None)
+            raise AssertionError(f"multisig.json bound to {executor}")
+        except pb.Failure as e:
+            assert "other than the multisig and its signer" in str(e), e
+    print("unit: the plan refuses an executor that is the multisig or its signer, verified-build without a system "
+          "authority and close-anchor-idl with a multisig; the proposal refuses a missing executor")
+
+    # a Program Metadata IDL address holding a buffer: the IDL comparison and the plan refuse it, naming the close
+    pm_buffer = {"owner": pb.PROGRAM_METADATA, "lamports": 1, "executable": False,
+                 "data": bytes([pb.PM_DISC_BUFFER]) + bytes(32) + pb.pubkey_bytes(signer_key) + bytes(64)}
+    real_account, real_rent = pb.Rpc.account, pb.Rpc.rent
+    pb.Rpc.account = lambda rpc, address, commitment="confirmed": pm_buffer
+    pb.Rpc.rent = lambda rpc, size: size
+    try:
+        (work / "idl.json").write_text(json.dumps({"address": prog, "instructions": []}))
+        pb.write_json(str(work / "settings.json"), unit_settings)
+        blocked = f"close it with `npx @solana-program/program-metadata close idl {prog}`"
+        for run_it in (
+                lambda: pb.cmd_idl_compare(argparse.Namespace(
+                    rpc="http://127.0.0.1:9", workspace=str(work), settings=str(work / "settings.json"),
+                    program=prog, idl=str(work / "idl.json"), out_dir=str(work / "idl"))),
+                lambda: pb.cmd_plan(argparse.Namespace(
+                    rpc="http://127.0.0.1:9", onchain=str(work / "onchain-pm.json"), so=str(work / "program.so"),
+                    idl=str(work / "idl.json"), proposer="", refund_to="", compute_unit_price=0, verified_build=False,
+                    settings="", repository="", probe_image="", executor="", out=str(work / "plan.json")))):
+            plain = {k: v for k, v in onchain.items() if k != "multisig"}
+            plain["idl"] = {**onchain["idl"], "exists": True,
+                            "blocked": pb.pm_idl_blocked(onchain["idl"]["address"], prog, pb.read_pm_account(
+                                pb.Rpc("http://127.0.0.1:9", job_slot=False), onchain["idl"]["address"]))}
+            pb.write_json(str(work / "onchain-pm.json"), plain)
+            try:
+                run_it()
+                raise AssertionError("a Program Metadata buffer at the IDL address passed")
+            except pb.Failure as e:
+                assert "holds a buffer, left by an unfinished program-metadata write" in str(e) and blocked in str(e), e
+    finally:
+        pb.Rpc.account, pb.Rpc.rent = real_account, real_rent
+    print("unit: a Program Metadata buffer at the IDL address fails the IDL comparison and the plan, naming the close")
+
+    # the source changes from the deployed release: a tag, a commit, the verified-build record's commit
+    repo = work / "repo"
+    git = ["git", "-C", str(repo), "-c", "user.name=test", "-c", "user.email=test@example.invalid"]
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    for i, name in enumerate(("deployed", "fix", "feature")):
+        (repo / f"{name}.rs").write_text(f"// {name}\n" * (i + 1))
+        subprocess.run([*git, "add", "-A"], check=True)
+        subprocess.run([*git, "commit", "-q", "-m", f"{name} commit"], check=True)
+        if name == "deployed":
+            subprocess.run([*git, "tag", "v1"], check=True)
+    deployed = subprocess.run([*git, "rev-parse", "v1"], check=True, capture_output=True, text=True).stdout.strip()
+
+    def diff(base: str, record: dict | None = None) -> tuple[subprocess.CompletedProcess, dict | None]:
+        out = work / "source-diff.json"
+        out.unlink(missing_ok=True)
+        pb.write_json(str(work / "onchain-vb.json"), {"verified_build": {"record": record} if record else {}})
+        result = subprocess.run([sys.executable, "-I", TOOL, "source-diff", "--workspace", str(repo), "--onchain",
+                                 str(work / "onchain-vb.json"), f"--base={base}", "--repository", "example/repo",
+                                 "--out", str(out)], text=True, capture_output=True, check=False)
+        return result, pb.read_json(str(out)) if out.is_file() else None
+
+    for base, record, origin in (("v1", None, "deployed-ref"), (deployed, None, "deployed-ref"),
+                                 ("", {"git_url": "https://github.com/Example/repo.git", "commit": deployed},
+                                  "the verified-build record's commit")):
+        result, found = diff(base, record)
+        assert result.returncode == 0 and found, result.stderr
+        assert (found["from"], found["origin"], found["ancestor"]) == (deployed, origin, True), found
+        assert [c.split(" ", 1)[1] for c in found["commits"]] == ["feature commit", "fix commit"], found["commits"]
+        assert "2 files changed" in found["stat"][-1], found["stat"]
+        lines = "\n".join(pb.source_changes_lines(found, "example/repo"))
+        assert f"https://github.com/example/repo/compare/{deployed}..." in lines and "fix commit" in lines, lines
+    result, found = diff("", {"git_url": "https://github.com/other/repo", "commit": deployed})
+    assert result.returncode == 0 and found is None, "another repository's record lists nothing"
+    result, found = diff("", {"git_url": "https://github.com/example/repo", "commit": "f" * 40})
+    assert result.returncode == 0 and found is None and "not a commit of the built repository" in result.stderr
+    result, found = diff("nosuch")
+    assert result.returncode and "deployed-ref 'nosuch' is not a commit of the built repository" in result.stderr
+    shutil.rmtree(work)
+    print("unit: source changes from a tag, a commit and the verified-build record's commit; an unknown "
+          "deployed-ref fails, an unknown record commit only warns")
 
 
 def mainnet_program(address: str, path: str | None) -> str:
