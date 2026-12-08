@@ -1026,7 +1026,7 @@ def canonical_json(raw: bytes) -> str:
 
 
 SETTING_KEYS = ("library-name", "base-image", "solana-verify-version", "cargo-args", "idl", "anchor-image",
-                "idl-rust-toolchain", "idl-committed", "close-anchor-idl", "idl-account", "multisig-tool")
+                "idl-rust-toolchain", "idl-committed", "close-anchor-idl", "idl-account")
 
 
 def crate_version(workspace: Path, library: str) -> str:
@@ -1115,21 +1115,6 @@ def cmd_settings(args):
         raise Failure("close-anchor-idl would close the Anchor IDL account that idl-account = anchor publishes to")
     if resolved["idl-rust-toolchain"] and not re.fullmatch(r"[A-Za-z0-9._-]+", resolved["idl-rust-toolchain"]):
         raise Failure(f"idl-rust-toolchain {resolved['idl-rust-toolchain']!r} is not a rustup toolchain name")
-    tool = resolved["multisig-tool"].strip()
-    if tool.startswith("/"):
-        raise Failure(f"multisig-tool {tool!r} is absolute; give a path relative to the repository root")
-    tool = tool.rstrip("/")
-    if tool:
-        # the review prints `cd -- <tool>` and the owners run it there; no component may read as an option
-        if not re.fullmatch(r"[A-Za-z0-9._][A-Za-z0-9._-]*(/[A-Za-z0-9._][A-Za-z0-9._-]*)*", tool) \
-                or ".." in tool.split("/"):
-            raise Failure(f"multisig-tool {resolved['multisig-tool']!r} is not a path relative to the repository root")
-        if not args.multisig:
-            raise Failure("multisig-tool is set, but the caller names no multisig: the owners' tool is for a multisig "
-                          "upgrade authority")
-        if not (workspace / tool / "package.json").is_file():
-            raise Failure(f"multisig-tool {tool}: no {tool}/package.json in the built commit")
-    resolved["multisig-tool"] = tool
 
     cargo_args = resolved["cargo-args"].replace("{commit}", commit).replace("{commit_short}", commit[:7])
     if "{version}" in cargo_args:
@@ -2851,34 +2836,27 @@ def multisig_entry_lines(title: str, entry: dict, roles: dict) -> list[str]:
     return lines + [""]
 
 
-def multisig_tool_lines(artifact: dict, tool: str, repository: str, commit: str) -> list[str]:
-    """The owners' commands of the repository's multisig tool at `tool`, at the built commit. They take multisig.json
-    from the proposal artifact even in the review: the tool checks that the multisig signer holds the buffer, which
-    holds only after the handoff, and by then it has funded the transaction account."""
-    pnpm = "pnpm multisig"
-    art = "--artifact multisig.json"
+def multisig_owner_lines(artifact: dict) -> list[str]:
+    """The owners' commands of spl-governance-cli's multisig group. They take multisig.json from the proposal
+    artifact even in the review: the CLI checks that the multisig signer holds the buffer, which holds only after
+    the handoff, and by then it has funded the transaction account."""
+    cli = f"pnpm cli -u {MAINNET_RPC}"
+    art = "multisig.json"
     lines = [
         "### Owners",
         "",
-        (f"With the repository's multisig tool (`{tool}`) at the built commit, and `multisig.json` of the run's "
-         "`program-buffer-proposal` artifact, which the handoff publishes; the `program-buffer-review` artifact "
-         "carries the same file for checking before the handoff. Propose only after a successful handoff: until then "
-         "the proposer holds the buffer, and the tool's buffer check fails after it has funded the transaction "
-         "account. Every command first checks the multisig and the transaction against it."),
-        "",
-        "```bash",
-        f"git clone https://github.com/{repository} && cd {shlex.quote(repository.split('/')[-1])}",
-        f"git checkout {commit}",
-        f"cd -- {shlex.quote(tool)} && pnpm install --frozen-lockfile",
-        "```",
-        "",
-        "Put `multisig.json` of the `program-buffer-proposal` artifact in that directory.",
+        ("With the `multisig` commands of [spl-governance-cli](https://github.com/marinade-finance/spl-governance-cli) "
+         "2.x (`develop`; `pnpm install && pnpm build`), and `multisig.json` of the run's `program-buffer-proposal` "
+         "artifact, which the handoff publishes; the `program-buffer-review` artifact carries the same file for "
+         "checking before the handoff. Propose only after a successful handoff: until then the proposer holds the "
+         "buffer, and the CLI's buffer check fails after it has funded the transaction account. Every command first "
+         "checks the multisig and the transaction against the file, and simulates before the Ledger signs."),
         "",
         ("One owner proposes the entries in order; their addresses go to `multisig-proposed.json`, and the proposal "
          "counts as that owner's approval:"),
         "",
         "```bash",
-        f"{pnpm} propose {art} --keypair usb://ledger",
+        f"{cli} -k usb://ledger multisig propose {art}",
         "```",
         "",
         ("Every approver checks each transaction (it also prints the approvals and the buffer's executable hash), "
@@ -2887,31 +2865,34 @@ def multisig_tool_lines(artifact: dict, tool: str, repository: str, commit: str)
         "```bash",
     ]
     for entry in artifact["transactions"]:
-        tx = f"--transaction <{entry['name'].upper()} TRANSACTION>"
-        lines += [f"{pnpm} check {art} {tx}", f"{pnpm} approve {art} {tx} --keypair usb://ledger"]
+        tx = f"<{entry['name'].upper()} TRANSACTION>"
+        lines += [f"{cli} multisig check {art} {tx}", f"{cli} -k usb://ledger multisig approve {art} {tx}"]
     lines += ["```", "", (f"Once approved, execute them in this order. Each needs the executor "
                           f"`{artifact['executor']}`, which signs and pays:"), "", "```bash"]
 
     def execute(entry: dict) -> str:
         others = [a["pubkey"] for a in entry["accounts"] if a["is_signer"] and a["pubkey"] != artifact["signer"]]
-        tx = f"--transaction <{entry['name'].upper()} TRANSACTION>"
-        if others == [artifact["executor"]]:
-            return f"{pnpm} execute {art} {tx} --signer <EXECUTOR KEYPAIR or usb://ledger>"
+        tx = f"<{entry['name'].upper()} TRANSACTION>"
+        if artifact["executor"] in others:
+            extra = [key for key in others if key != artifact["executor"]]
+            return (f"{cli} -k <EXECUTOR KEYPAIR or usb://ledger> multisig execute {art} {tx}"
+                    + "".join(f" --signer <{key} KEYPAIR>" for key in extra))
         if others:
-            return f"{pnpm} execute {art} {tx} " + " ".join(f"--signer <{key} KEYPAIR>" for key in others)
-        return f"{pnpm} execute {art} {tx} --fee-payer usb://ledger"
+            return f"{cli} -k usb://ledger multisig execute {art} {tx} " + " ".join(
+                f"--signer <{key} KEYPAIR>" for key in others)
+        return f"{cli} -k usb://ledger multisig execute {art} {tx}"
 
     lines += [execute(entry) for entry in artifact["transactions"]]
     lines += ["```", "", "To abandon the upgrade instead, the abort entries take the same steps:", "", "```bash",
-              f"{pnpm} propose --abort {art} --keypair usb://ledger"]
+              f"{cli} -k usb://ledger multisig propose {art} --abort"]
     for entry in artifact["abort"]:
-        tx = f"--transaction <{entry['name'].upper()} TRANSACTION>"
-        lines += [f"{pnpm} check {art} {tx}", f"{pnpm} approve {art} {tx} --keypair usb://ledger", execute(entry)]
+        tx = f"<{entry['name'].upper()} TRANSACTION>"
+        lines += [f"{cli} multisig check {art} {tx}", f"{cli} -k usb://ledger multisig approve {art} {tx}",
+                  execute(entry)]
     return lines + ["```", ""]
 
 
-def multisig_section(artifact: dict, refund_to: str, review: bool, program: str, tool: str = "",
-                     repository: str = "", commit: str = "") -> list[str]:
+def multisig_section(artifact: dict, refund_to: str, review: bool, program: str) -> list[str]:
     name = "program-buffer-review" if review else "program-buffer-proposal"
     ms, executor, signer_key = artifact["multisig"], artifact["executor"], artifact["signer"]
     roles = {signer_key: "multisig signer", executor: "**executor**"}
@@ -2922,10 +2903,10 @@ def multisig_section(artifact: dict, refund_to: str, review: bool, program: str,
         f"ownerSetSeqno {artifact['owner_set_seqno']}), signer `{signer_key}`: `multisig.json` of the `{name}` "
         "artifact, one instruction per multisig transaction.",
         "",
-        "A multisig owner proposes each entry of multisig.json in order with the repository's multisig tool, "
-        "using a Ledger. The owners check and approve each one (below), then execute them in the same order.",
+        "A multisig owner proposes each entry of multisig.json in order with spl-governance-cli's `multisig` "
+        "commands, using a Ledger. The owners check and approve each one, then execute them in the same order; the "
+        "commands are under Owners, below.",
         "",
-        *([] if not tool else [f"The tool is `{tool}`: its commands are under Owners, below.", ""]),
         f"The executor `{executor}` co-signs every transaction, the abort's too: it is the last account of each "
         "instruction, a signer the inner program leaves unread, and the multisig program passes the stored signer "
         "flags on, so once approved, none executes without the executor's signature. Keep the executor's key until "
@@ -2939,8 +2920,7 @@ def multisig_section(artifact: dict, refund_to: str, review: bool, program: str,
               f"buffer, rent to `{refund_to}`:", ""]
     for entry in artifact["abort"]:
         lines += multisig_entry_lines(f"`{entry['name']}`", entry, roles)
-    if tool:
-        lines += multisig_tool_lines(artifact, tool, repository, commit)
+    lines += multisig_owner_lines(artifact)
     lines += [
         "### Approvers",
         "",
@@ -3100,8 +3080,7 @@ def cmd_report(args):
     if args.stage in ("review", "proposal"):
         out_dir, review = Path(args.out_dir), args.stage == "review"
         if multisig:
-            lines += multisig_section(read_json(str(out_dir / "multisig.json")), args.refund_to, review, plan["program"],
-                                      settings.get("multisig-tool", ""), args.repository, settings["commit"])
+            lines += multisig_section(read_json(str(out_dir / "multisig.json")), args.refund_to, review, plan["program"])
         else:
             lines += proposal_section(read_json(str(out_dir / "payloads.json")), gov, args.refund_to,
                                       review=review, program=plan["program"], uploader=authority)
@@ -3252,7 +3231,6 @@ def main(argv=None):
     c.add_argument("--workspace", required=True)
     c.add_argument("--file", required=True)
     c.add_argument("--out", required=True)
-    c.add_argument("--multisig", default="", help="the caller's multisig input, which multisig-tool needs")
     for key in SETTING_KEYS:
         c.add_argument(f"--{key}", default="")
 

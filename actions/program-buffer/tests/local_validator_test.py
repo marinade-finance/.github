@@ -6,8 +6,8 @@ by tests/cpi-executor, signed by its PDA `[b"treasury"]`, which is the test prog
 authority. CPI matters: it refuses the permissionless ExtendProgram and limits how much one
 transaction may grow an account.
 
-The multisig scenario upgrades through the mainnet Serum multisig program, driven the way the
-repository's multisig tool drives it, and publishes the IDL to the program's Anchor IDL account,
+The multisig scenario upgrades through the mainnet Serum multisig program, driven the way
+spl-governance-cli's multisig commands drive it, and publishes the IDL to the program's Anchor IDL account,
 whose authority is the same treasury PDA.
 
 Two runs: one with the feature set of mainnet in late 2026 (ExtendProgramChecked inactive, so
@@ -146,7 +146,7 @@ def sighash(name: str) -> bytes:
 
 
 class Multisig:
-    """The mainnet Serum multisig program, driven as the repository's multisig tool drives it: one multisig
+    """The mainnet Serum multisig program, driven as spl-governance-cli's multisig commands drive it: one multisig
     transaction per multisig.json entry, proposed by an owner, approved, then executed with the stored
     accounts as the remaining accounts."""
 
@@ -260,7 +260,7 @@ class Scenario:
         pb.write_json(settings, {"commit": "0" * 40, "library-name": "test_program", "build-argv": ["true"],
                                  "solana-verify-version": "0.4.15", "idl": "idl.json", "source": {},
                                  "base-image": self.image,
-                                 **({"idl-account": "anchor", "multisig-tool": "scripts/multisig"} if multisig else {})})
+                                 **({"idl-account": "anchor"} if multisig else {})})
         compare_dir = self.path(f"{tag}-idl")
         os.makedirs(compare_dir, exist_ok=True)
         if idl:
@@ -582,20 +582,18 @@ def multisig_scenarios(args, work: Path, rpc: pb.Rpc, keys: dict[str, pb.Keypair
     assert pb.read_program(rpc, n.program)["hash"] == before["hash"]
     multisig.execute(tx, upgrade, (executor,))
     n.check_upgraded(grown, result, None)
-    # the review gives the owners' commands of the repository's multisig tool, every entry executed by E
+    # the review gives the owners' commands of spl-governance-cli, every entry executed by E
     review = Path(work / "n1-review.md").read_text()
-    art = "--artifact multisig.json"
-    for line in (f"git checkout {'0' * 40}", "cd -- scripts/multisig && pnpm install --frozen-lockfile",
-                 "Put `multisig.json` of the `program-buffer-proposal` artifact in that directory.",
-                 f"pnpm multisig propose {art} --keypair usb://ledger",
-                 f"pnpm multisig check {art} --transaction <UPGRADE TRANSACTION>",
-                 f"pnpm multisig approve {art} --transaction <UPGRADE TRANSACTION> --keypair usb://ledger",
-                 (f"pnpm multisig execute {art} --transaction <UPGRADE TRANSACTION> --signer <EXECUTOR KEYPAIR or "
-                  "usb://ledger>"),
+    cli = f"pnpm cli -u {pb.MAINNET_RPC}"
+    for line in ("spl-governance-cli](https://github.com/marinade-finance/spl-governance-cli) 2.x (`develop`",
+                 f"{cli} -k usb://ledger multisig propose multisig.json",
+                 f"{cli} multisig check multisig.json <UPGRADE TRANSACTION>",
+                 f"{cli} -k usb://ledger multisig approve multisig.json <UPGRADE TRANSACTION>",
+                 f"{cli} -k <EXECUTOR KEYPAIR or usb://ledger> multisig execute multisig.json <UPGRADE TRANSACTION>",
                  f"Each needs the executor `{executor.pubkey}`, which signs and pays:",
-                 f"pnpm multisig propose --abort {art} --keypair usb://ledger",
-                 (f"pnpm multisig execute {art} --transaction <CLOSE-BUFFER TRANSACTION> --signer <EXECUTOR KEYPAIR or "
-                  "usb://ledger>"),
+                 f"{cli} -k usb://ledger multisig propose multisig.json --abort",
+                 (f"{cli} -k <EXECUTOR KEYPAIR or usb://ledger> multisig execute multisig.json "
+                  "<CLOSE-BUFFER TRANSACTION>"),
                  f"The executor `{executor.pubkey}` co-signs every transaction, the abort's too",
                  "python3 -I program_buffer.py check-multisig --transaction <UPGRADE TRANSACTION>"):
         assert line in review, f"the review lacks: {line}"
@@ -634,8 +632,8 @@ def multisig_scenarios(args, work: Path, rpc: pb.Rpc, keys: dict[str, pb.Keypair
     vb = rpc.account(pb.otter_verify_address(n.program, multisig.signer))
     assert vb and vb["owner"] == pb.OTTER_VERIFY and rpc.balance(multisig.signer) == 0, "the signer paid the record"
     review = Path(work / "n2-review.md").read_text()
-    assert ("pnpm multisig execute --artifact multisig.json --transaction <VERIFIED-BUILD TRANSACTION> --signer "
-            "<EXECUTOR KEYPAIR or usb://ledger>") in review, "the record is executed by the executor"
+    assert (f"pnpm cli -u {pb.MAINNET_RPC} -k <EXECUTOR KEYPAIR or usb://ledger> multisig execute multisig.json "
+            "<VERIFIED-BUILD TRANSACTION>") in review, "the record is executed by the executor"
     print(f"[{label}] n2: IDL resized {resize['from']} -> {resize['to']}, verified-build record {pb.sol(record)} SOL")
 
     # n3: a large IDL grows in two steps, the account reading empty between them. The IDL proposal runs on the
@@ -1008,36 +1006,21 @@ def unit_tests():
         assert "failed" in str(e), e
     print("unit: a processed error expires unconfirmed, a confirmed one fails")
 
-    # multisig-tool: only with a multisig, and only where the built commit has the tool
+    # multisig-tool is gone (spl-governance-cli carries the owners' commands): a file that still sets it is refused
     workspace = Path(tempfile.mkdtemp(prefix="pb-settings-"))
     (workspace / ".github").mkdir()
     (workspace / ".github/program-buffer.toml").write_text(
         'library-name = "test_program"\nbase-image = "example/image:1"\nmultisig-tool = "scripts/multisig"\n')
     git = ["git", "-C", str(workspace), "-c", "user.name=test", "-c", "user.email=test@example.invalid"]
-
-    def commit():
-        subprocess.run([*git, "add", "-A"], check=True)
-        subprocess.run([*git, "commit", "-q", "-m", "settings"], check=True)
-
-    def settings(*argv: str) -> subprocess.CompletedProcess:
-        return subprocess.run([sys.executable, "-I", TOOL, "settings", "--workspace", str(workspace), "--file",
-                               ".github/program-buffer.toml", "--out", str(workspace / "settings.json"), *argv],
-                              text=True, capture_output=True, check=False)
-
     subprocess.run(["git", "init", "-q", str(workspace)], check=True)
-    commit()
-    result = settings()
-    assert result.returncode and "the caller names no multisig" in result.stderr, result.stderr
-    result = settings("--multisig", pb.SYSTEM_PROGRAM)
-    assert result.returncode and "no scripts/multisig/package.json in the built commit" in result.stderr, result.stderr
-    (workspace / "scripts/multisig").mkdir(parents=True)
-    (workspace / "scripts/multisig/package.json").write_text("{}\n")
-    commit()
-    result = settings("--multisig", pb.SYSTEM_PROGRAM)
-    assert result.returncode == 0, result.stderr
-    assert pb.read_json(str(workspace / "settings.json"))["multisig-tool"] == "scripts/multisig"
+    subprocess.run([*git, "add", "-A"], check=True)
+    subprocess.run([*git, "commit", "-q", "-m", "settings"], check=True)
+    result = subprocess.run([sys.executable, "-I", TOOL, "settings", "--workspace", str(workspace), "--file",
+                             ".github/program-buffer.toml", "--out", str(workspace / "settings.json")],
+                            text=True, capture_output=True, check=False)
+    assert result.returncode and "unknown key(s) ['multisig-tool']" in result.stderr, result.stderr
     shutil.rmtree(workspace)
-    print("unit: multisig-tool refused without a multisig or its package.json, taken with both")
+    print("unit: a settings file with the removed multisig-tool key is refused")
 
     # the write job's proposal refusals, made by the plan first so that a dry run fails; no RPC is reached
     work = Path(tempfile.mkdtemp(prefix="pb-unit-"))
