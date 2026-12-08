@@ -3075,7 +3075,8 @@ def cmd_report(args):
                 rows,
                 "",
                 f"Refunds go to `{plan['refund_to']}`: all but fees on `refund`, "
-                f"{sol(plan['refundable_lamports'])} SOL after an upgrade. Cancel: reject `write`.",
+                f"{sol(plan['refundable_lamports'])} SOL after an upgrade. Cancel: reject `write`, then run "
+                "*Program buffer close*, which returns what the proposer holds.",
                 "",
             ]
     if args.stage == "review":

@@ -289,7 +289,7 @@ jobs:
 
 The jobs that hold the key run the Solana CLI from `cli-image`, `solana-verifiable-build` 4.0.3 by digest unless a caller overrides it. An override must also be a digest reference (`name@sha256:<64 hex>`). With a tag, the run fails in its first job, before any job gets the key.
 
-`program-buffer-close.yml` is the manual cleanup for buffers the proposer still holds when the run can no longer refund them (runner lost, run cancelled, approval expired after 30 days): it closes the proposer's buffers and sweeps its balance. With `program-id` it also closes that program's Anchor IDL buffers (`idl-account = anchor`). After the handoff the buffers belong to the authorities, and only their aborts close them:
+`program-buffer-close.yml` is the manual cleanup for buffers the proposer still holds when the run can no longer refund them (runner lost, run cancelled, approval expired after 30 days): it closes the proposer's buffers and sweeps its balance. It is also how a funded proposer is emptied when `write` is rejected or its approval expires: the write job never starts, so `refund` does not run. With `program-id` it also closes that program's Anchor IDL buffers (`idl-account = anchor`). After the handoff the buffers belong to the authorities, and only their aborts close them:
 
 - `abort.yaml`: the program buffer of a governance-held program, and the Program Metadata IDL buffer;
 - the `abort` entries of `multisig.json`: the program buffer of a multisig-held program;
