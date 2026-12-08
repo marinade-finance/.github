@@ -585,7 +585,7 @@ def multisig_scenarios(args, work: Path, rpc: pb.Rpc, keys: dict[str, pb.Keypair
     # the review gives the owners' commands of spl-governance-cli, every entry executed by E
     review = Path(work / "n1-review.md").read_text()
     cli = f"pnpm cli -u {pb.MAINNET_RPC}"
-    for line in ("spl-governance-cli](https://github.com/marinade-finance/spl-governance-cli) 2.x (`develop`",
+    for line in ("spl-governance-cli](https://github.com/marinade-finance/spl-governance-cli) 2.x (`main`",
                  f"{cli} -k usb://ledger multisig propose multisig.json",
                  f"{cli} multisig check multisig.json <UPGRADE TRANSACTION>",
                  f"{cli} -k usb://ledger multisig approve multisig.json <UPGRADE TRANSACTION>",

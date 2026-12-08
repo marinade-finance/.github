@@ -2769,7 +2769,7 @@ def proposal_section(payloads: dict, gov: dict, refund_to: str, review: bool, pr
         "",
         note + f"Governance `{gov.get('governance', '')}` (council). Manifests: `{artifact}` artifact. "
         "[spl-governance-cli](https://github.com/marinade-finance/spl-governance-cli) 2.x "
-        "(`develop`; `pnpm install && pnpm build`):",
+        "(`main`; `pnpm install && pnpm build`):",
         "",
         "```bash",
         f"pnpm cli -u {MAINNET_RPC} -k usb://ledger proposal create-batch {manifest_name}",
@@ -2846,7 +2846,7 @@ def multisig_owner_lines(artifact: dict) -> list[str]:
         "### Owners",
         "",
         ("With the `multisig` commands of [spl-governance-cli](https://github.com/marinade-finance/spl-governance-cli) "
-         "2.x (`develop`; `pnpm install && pnpm build`), and `multisig.json` of the run's `program-buffer-proposal` "
+         "2.x (`main`; `pnpm install && pnpm build`), and `multisig.json` of the run's `program-buffer-proposal` "
          "artifact, which the handoff publishes; the `program-buffer-review` artifact carries the same file for "
          "checking before the handoff. Propose only after a successful handoff: until then the proposer holds the "
          "buffer, and the CLI's buffer check fails after it has funded the transaction account. Every command first "
