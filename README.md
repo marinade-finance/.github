@@ -222,6 +222,149 @@ Then trigger it from the **Actions** tab. RPC URLs default to the public Solana 
 
 `fail-on-mismatch` defaults to true, but only the clusters in `blocking-clusters` (default `mainnet mainnet-beta`) can fail the job. One local build cannot match two clusters holding different deployments, so a repo declaring the same program under both mainnet and devnet would otherwise be permanently red. Non-blocking clusters are still reported in the summary. Set `blocking-clusters: "*"` to gate on all of them, or `fail-on-mismatch: false` to observe drift without blocking anywhere.
 
+## Program buffer proposals (`program-buffer.yml`)
+
+A manually dispatched reusable workflow that prepares a program upgrade for an SPL Governance vote, or for a Serum multisig (see [Multisig upgrade authority](#multisig-upgrade-authority)). Nobody needs the build to come from CI: voters rebuild the commit themselves and compare hashes. The workflow does the chores around that and holds one funded hot key for the length of a run.
+
+1. **build**, **idl** and **plan** (no secrets): `build` checks out `ref` (any commit, tag or branch), builds it with `solana-verify` and reads the deployed hash and upgrade authority. In parallel, `idl` generates the IDL and compares it with the committed and on-chain ones; the two compile for different targets and share nothing. `plan` joins them and prints the SOL the run needs. It also refuses what the write job's proposal would: an `executor` that is the multisig or its signer, `verified-build` with an upgrade authority that is not a system account, `close-anchor-idl` with a multisig, or a Program Metadata IDL address that holds a buffer, left by an unfinished program-metadata write (the error gives the `program-metadata close` command). A **dry run** stops here. Use one to check a past commit against the deployment.
+2. **write** waits for approval of the `program-buffer-write` environment. The approver confirms the proposer is funded. The job writes the program buffer and an IDL buffer ([Program Metadata](https://github.com/solana-program/program-metadata) canonical `idl`) and reads them back against the build. A failed `solana program write-buffer` is retried twice with the same buffer, which resumes it: the CLI rewrites only the chunks that differ and pays no rent again. This covers RPC hiccups such as a load-balanced node answering `getFeeForMessage` with null for a fresh blockhash, which the CLI reports as "Invalid blockhash" before sending anything. The buffers still belong to the proposer. The summary (and the `program-buffer-review` artifact) shows the verification steps and the proposal they will get.
+3. Then you decide. Each step has its own environment, so the approval dialog and the run's log name it:
+   - **handoff** (approve `program-buffer-handoff`): extends the program data when needed, hands both buffers to the upgrade authority in one transaction, renders the final proposal and sweeps the proposer's balance to `refund-to`. Before sending, it simulates that transaction's `SetAuthority` together with the `Upgrade` signed by the upgrade authority, so a build the loader refuses (an sBPF version the cluster does not enable, a program data account too small) fails here, with the buffers still the proposer's, rather than at execution after the vote. The simulation is skipped when the proposal itself extends the program data (`ExtendProgramChecked`): a program cannot be upgraded in the slot it was extended in. The handoff also re-reads the Program Metadata IDL and refuses (start a new run) when it no longer has the size the proposal was planned for. Re-running a handoff whose transaction landed sends nothing and only repeats the checks, so the proposal artifact can still be produced. Those checks include that the proposal still fits the chain: the program data extension, the Program Metadata IDL and the Anchor IDL account's size as planned; when they no longer hold, the buffers belong to the authority already and the aborts close them.
+   - **refund** (reject `program-buffer-handoff`, then approve `program-buffer-refund`): closes both buffers and sweeps everything to `refund-to`. Only the fees already paid are spent.
+
+The jobs after build download its artifacts and run none of the repository's code. A failed or cancelled job closes the buffers the proposer still holds and sweeps it. Until the handoff job marks itself started, nothing has moved: a rejected approval or a key that does not load leaves it unmarked, and refund runs.
+
+The run summary and the `program-buffer-proposal` artifact (after the handoff) hold:
+
+- the built, buffer and deployed hashes;
+- the source changes since the deployed release: the commits and the diffstat from `deployed-ref` (an input: a commit, tag or branch) to `ref`, with a compare link of the two commits. When `deployed-ref` is not an ancestor of `ref` (a rollback, or another branch), it also lists the commits the upgrade removes. Without `deployed-ref`, the commit of the program's verified-build record is used when it names this repository. Nothing checks that this commit built the deployed hash;
+- verification steps for macOS (zsh) and Ubuntu/Debian, with every value written out, and what the chain must read after execution: the program hash equal to the build, the program buffer gone, and the on-chain IDL's hash equal to the published one;
+- the proposal as a [spl-governance-cli](https://github.com/marinade-finance/spl-governance-cli) 2.x manifest (`proposal create-batch proposal.yaml`), with each instruction also listed as Realms custom-instruction base64;
+- `abort.yaml`, a proposal that closes the buffers and returns their rent if the vote fails.
+
+The proposal's transactions are, in order:
+
+1. Program data extensions, only when the build outgrows the program data and the cluster has `ExtendProgramChecked` (see below).
+2. BPF loader `Upgrade`, with the buffer lamports going to `refund-to`.
+   With the `verified-build: true` input (public repositories only: the verifier clones the repository), the next transaction writes the explorer's verified-build record ([otter-verify](https://github.com/otter-sec/otter-verify)), signed and paid for by the upgrade authority, a native treasury. After execution, `solana-verify remote submit-job --program-id <PROGRAM> --uploader <TREASURY>` queues the verification. The run reads whether the record exists when it builds, so of two proposals pending for one program, the later one's record transaction fails (initialize on an existing record); its upgrade transaction is separate and unaffected.
+3. IDL allocate and extends.
+4. IDL write from the buffer, initialize (or set-data on an existing IDL), and close the IDL buffer to `refund-to`.
+
+The governance runs each proposal transaction as one instruction, and its inner instructions may grow an account by at most 10,240 bytes in total. Every growth is therefore split into transactions of at most that size. Execute the transactions in the listed order: one whose prerequisites are not in place yet (an allocation before the program upgrade that pays for it, a write before its allocation) fails, and initialize always runs in the same transaction as its write.
+
+### A build that outgrows its program data
+
+The program data must hold the new code before `Upgrade`. The plan grows it, and charges only the rent the account does not already hold. Programs deployed before the rent reduction often hold enough already. The rent stays with the program and is not refundable. How the extension happens depends on one feature gate, which the tool reads from the cluster:
+
+- **`ExtendProgramChecked` inactive** (mainnet as of November 2026; the gate `2oMRZEDW…` is not scheduled). Only the permissionless `ExtendProgram` exists, and the runtime refuses it inside an inner instruction, so no governance proposal can extend a program. The handoff job's proposer extends the program data before the vote, by at least 10,240 bytes (mainnet's minimum). Before each send it checks that the upgrade authority is still the reviewed one, and sends nothing otherwise. The rent goes into the program data and is not refundable. This is irreversible but harmless: the deployed code stays as it is. The check is not a guarantee at execution: `ExtendProgram` is permissionless, so it cannot bind the authority, and should the authority move between the check and the extension landing, the rent is spent on a program the run no longer proposes for. The review summary says so before the handoff is approved.
+- **`ExtendProgramChecked` active.** Only the upgrade authority can extend. The proposal carries one 10,240-byte `ExtendProgramChecked` per transaction before the upgrade, because a program extends once per block. The proposer prefunds the rent at the handoff, and it stays in the program data even if the vote fails.
+
+### Setup per program repository
+
+1. On a trusted machine, run `solana-keygen new -o proposer.json`. Use one key per repository: a failed run closes every buffer its key holds.
+2. Create the environments `program-buffer-write`, `program-buffer-handoff` and `program-buffer-refund` (the cleanup workflow uses the last), each with:
+   - required reviewers, with *Prevent self-review* on;
+   - deployment branches limited to the default branch;
+   - secret `PROGRAM_BUFFER_KEYPAIR` set to the content of `proposer.json`;
+   - secret `PROGRAM_BUFFER_RPC_URL` set to a mainnet RPC that lands transactions (the public endpoint drops buffer writes).
+
+   The environments' branch rule decides where the workflow file comes from, not what is built, so any `ref` can still be proposed. The write job also refuses to run outside the default branch.
+3. Add the callers and put the key's public key in their `proposer:` (distributor's [`program-buffer.yml`](https://github.com/marinade-finance/distributor/blob/main/.github/workflows/program-buffer.yml) is the example). Both callers pass `secrets: inherit` (without it `write` gets no key) and share one `concurrency` group. `secrets: inherit` hands the called workflow every secret the caller can see, so pin it by commit SHA: it handles a funded key.
+
+```yaml
+jobs:
+  program-buffer:
+    uses: marinade-finance/.github/.github/workflows/program-buffer.yml@<sha>
+    secrets: inherit # the only way the called jobs see the environment's secrets
+    with:
+      ref: ${{ inputs.ref }}
+      dry-run: ${{ inputs.dry-run }}
+      refund-to: ${{ inputs.refund-to }}
+      program-id: meRdrpyDCAbQxunjZSLmJ78GxQcn4fJUvqU93GoHZr1
+      governance: 7iUtTuZAh2Len8LiC1u68gUMPMsKh9kce9bcbdGwtBZY
+      proposer: <public key of PROGRAM_BUFFER_KEYPAIR>
+      library-name: merkle_distributor
+      idl: anchor
+```
+
+The jobs that hold the key run the Solana CLI from `cli-image`, `solana-verifiable-build` 4.0.3 by digest unless a caller overrides it. An override must also be a digest reference (`name@sha256:<64 hex>`). With a tag, the run fails in its first job, before any job gets the key.
+
+`program-buffer-close.yml` is the manual cleanup for buffers the proposer still holds when the run can no longer refund them (runner lost, run cancelled, approval expired after 30 days): it closes the proposer's buffers and sweeps its balance. It is also how a funded proposer is emptied when `write` is rejected or its approval expires: the write job never starts, so `refund` does not run. With `program-id` it also closes that program's Anchor IDL buffers (`idl-account = anchor`). After the handoff the buffers belong to the authorities, and only their aborts close them:
+
+- `abort.yaml`: the program buffer of a governance-held program, and the Program Metadata IDL buffer;
+- the `abort` entries of `multisig.json`: the program buffer of a multisig-held program;
+- `idl-abort.yaml`: the Anchor IDL buffers, and only before any transaction of the IDL proposal executed (see [Multisig upgrade authority](#multisig-upgrade-authority)).
+
+### Multisig upgrade authority
+
+For a program whose upgrade authority is the signer of a [Serum multisig](https://github.com/coral-xyz/multisig) (liquid-staking-program), the caller sets these inputs instead of `governance`:
+
+| Input | Purpose |
+| --- | --- |
+| `multisig` | The multisig account. The run reads its owners, threshold, nonce and ownerSetSeqno, and requires the program's upgrade authority to be its signer, `create_program_address([multisig, [nonce]], <multisig program>)` |
+| `executor` | Required unless dry-run. A key appended as a read-only signer to every instruction of `multisig.json`, the abort's too. The inner programs leave the extra account unread (the loader's `Upgrade`, `ExtendProgramChecked` without a payer and `Close` of a buffer read only their leading accounts; otter-verify is an Anchor program), but the multisig program passes the stored signer flags on, so once the owners approve, nothing executes without this key's signature |
+| `idl-governance` | The governance whose native treasury is the authority of the program's Anchor IDL account (defaults to `governance`). Required with `idl-account = anchor` |
+
+Instead of `proposal.yaml`, the run writes `multisig.json`: the multisig, its program, signer, threshold, ownerSetSeqno and executor, then `transactions` in execution order (`extend-N` with `ExtendProgramChecked`, `upgrade`, `verified-build`) and `abort` (`close-buffer`). Each entry is one instruction with its accounts and flags, as a multisig transaction stores it, the executor last. An owner proposes the entries in order with the `multisig` commands of [spl-governance-cli](https://github.com/marinade-finance/spl-governance-cli) on a Ledger. Approvers check each multisig transaction with `program_buffer.py check-multisig`, which also lists the approvals so far; the report prints the command for every entry.
+
+The review and the proposal summary also give the owners' commands of spl-governance-cli 2.x (`multisig propose`, `check`, `approve`, `execute`): take `multisig.json` from the `program-buffer-proposal` artifact (the CLI checks that the multisig holds the buffer, so owners propose only after the handoff), propose the entries with a Ledger, check and approve each one, execute them in order, each with the executor's signature, and the abort with `propose --abort`.
+
+With `verified-build`, the multisig signer pays the record's rent, so the handoff sends it what it lacks.
+
+At the handoff the proposer also prefunds what the IDL proposal's resize needs: the Anchor IDL account's extra rent and, for a resize in several steps, the IDL treasury's share. The plan counts these, and the signer's record rent, as spent: they stay on chain when the vote fails or the multisig never executes, unlike the buffers' rent, which the abort returns.
+
+The Program Metadata IDL needs several instructions in one transaction, which a multisig transaction cannot hold, so a multisig program publishes its IDL to its Anchor IDL account (`idl-account = anchor`). That account must exist already, owned by the `idl-governance` treasury. The IDL goes to its own proposal for `idl-governance`, `idl-proposal.yaml` (`idl-abort.yaml` closes the IDL buffers), executed after the upgrade. Anchor's `IdlResize` grows only an IDL account whose `data_len` is 0, by at most 10,000 bytes per call, and charges its authority `rent(new size) - lamports`, panicking when the account holds more, as one paid at the older, higher rent does. So when the IDL outgrows the account, the write job also creates an empty IDL buffer; the proposal sets it on the account, resizes it (to at least the size its lamports pay for) and then sets the new IDL. The handoff prefunds the account to the rent of the first step; further steps take their rent from the treasury, which the handoff funds. With one step, the IDL account never reads empty between transactions. With several, it reads empty from the first until the one that sets the new IDL, so `idl-abort.yaml` is only for an IDL proposal none of whose transactions executed: after a partial execution, execute (or re-propose) the remaining transactions; the IDL buffer still belongs to the treasury.
+
+Anchor 1.0 removed the legacy IDL instructions (mainnet's validator-bonds, on Anchor 1.2.1, answers them with `InstructionFallbackNotFound`, 101), and a `no-idl` build has none, so the plan checks them:
+
+- The deployed program runs the write job's and the cleanup's (create buffer, write, set authority, close). Each is simulated on an account that makes the handler itself fail with a known Anchor error (`AccountNotInitialized`, or `ConstraintZero` for create buffer), as Anchor 0.27 (the deployed mSOL) and 0.31.1 do: on chain, with the fee from the IDL treasury, `refund-to` or the proposer, whichever holds enough; when none does, on a local validator loaded with the deployed code.
+- The build runs the IDL proposal and its abort after the upgrade. It is not on chain yet, so the plan executes both against it, each on a fresh local validator: `solana-test-validator` from `cli-image`, with the build at the program's address and the program's Anchor IDL account as on mainnet. The buffers are written by the write job's code (on the build there, on the deployed program in the run), handed over and prefunded by the handoff's, and then the manifest's exact instructions run in its transactions, set buffer, resize and close probed first. The plan then checks the IDL account (the new IDL; for the abort, unchanged) and that the buffers' rent reached `refund-to`.
+- What this does not cover: a local key K stands for the IDL authority (the IDL account's authority is overridden to it) and signs the instructions directly, where the governance signs them through CPI; and `solana-test-validator` keeps its genesis rent (6,960 lamports per byte, mainnet's is 5,080), so the IDL account's and the authority's lamports are scaled by that ratio. Rent is linear in the size, so the resize planned from mainnet holds unchanged, which is checked. The CPI execution itself is covered by the local suite.
+- The IDL account and K start the local validator with mainnet's lamports, scaled, whatever the authority holds; a local payer funds only what the write job's and the handoff's code pay. Local transactions are polled every 0.2 s: both runs for a 296 KiB packed IDL (337 writes, 30 resize steps) took 159 s and 146 s, so the plan job's timeout is 30 minutes.
+- `plan.json` records how each was checked (`idl.handler_check`). The step pulls `cli-image` on the plan runner (on GitHub, the whole Funding plan step took 48 s with the probes alone) and signs only local transactions, with keys it makes, so with `idl-account = anchor` the plan job installs `python3-cryptography`. A validator that does not start within 90 s fails the plan.
+- The local validators run with `--security-opt seccomp=unconfined`: Agave 3.x+ requires io_uring, which Docker's default seccomp profile blocks. The container runs on an ephemeral runner and holds no secrets.
+
+The write job sends each Anchor `IdlWrite` once per blockhash and, when one expires without a status, decides from the buffer's `data_len`, read at a slot past the expiry, whether to send that chunk again: `IdlWrite` appends, so a chunk sent twice would be written twice. It never signs a second transaction for a chunk while the first may still land: a refused preflight (a lost response the RPC retried, a node that lags) keeps the signed transaction and rebroadcasts it until it has a status or its blockhash expires. The cleanup and the sweep of a run whose resolved `idl-account` is `anchor` also look for the program's Anchor IDL buffers. Only then: that scan covers all the program's accounts, which can be many.
+
+### Build settings
+
+`.github/program-buffer.toml` is read at the commit being built, so a settings change stays tied to the commits it applies to. Its keys override the caller inputs of the same name. A commit older than the file uses the caller's values.
+
+| Key | Default | Purpose |
+| --- | --- | --- |
+| `library-name` | — | Crate `[lib]` name |
+| `base-image` | derived from `Cargo.lock`'s `solana-program` | Verifiable build image. The run records the digest it pulled; the review's rebuild command and the verified-build record use that digest, so a retagged image cannot change what voters rebuild |
+| `solana-verify-version` | `0.4.15` | A bump can change the hash |
+| `cargo-args` | — | After `--` of `solana-verify build`; `{commit}`, `{commit_short}` (7 characters) and `{version}` (the library crate's `[package] version`) are substituted, e.g. `--config "env.GIT_REV='{commit_short}'"` |
+| `idl` | `none` | `anchor` runs `anchor idl build` in `anchor-image`; a path takes a committed IDL JSON |
+| `anchor-image` | `solanafoundation/anchor:v<Anchor.toml anchor_version>`; `quay.io/ottersec/anchor` from Anchor 1 (Docker Hub stops at v1.0.0) | Image for `anchor idl build`; its pulled digest goes into the review's IDL command |
+| `idl-rust-toolchain` | the image's `nightly` (anchor 0.31.1: 1.88.0-nightly of 2025-04-19) | Toolchain of `anchor idl build`, which needs a nightly; set a dated one when `Cargo.lock` needs a newer Rust |
+| `idl-committed` | — | An IDL the repository keeps; the run compares it with the generated one |
+| `close-anchor-idl` | `false` | `true` closes the program's legacy Anchor IDL account (`anchor:idl`, owned by the upgrade authority) in the proposal, before the upgrade, so the deployed program runs Anchor's `IdlCloseAccount`; the Program Metadata IDL replaces it |
+| `idl-account` | `program-metadata` | Where the IDL goes: the Program Metadata canonical account, or `anchor`, the program's existing Anchor IDL account, through the `idl-governance` proposal (see [Multisig upgrade authority](#multisig-upgrade-authority)) |
+
+The published IDL is the one generated from the built commit. When the repository also commits one (`idl-committed`), the run compares the two and raises a warning annotation if they differ. The summary then lists the instructions, accounts, types, events and errors that differ, plus the diff. The generated IDL is also compared with the IDL on chain, which shows voters what the proposal changes. The full diffs are in the build artifact (`idl-committed.diff`, `idl-onchain.diff`).
+
+### Tested, and what is not covered
+
+`actions/program-buffer/tests/local_validator_test.py` runs the tool on a `solana-test-validator` (Agave 4.x, with the Program Metadata binary dumped from mainnet). The proposal transactions are executed the way the governance executes them: through CPI, by `tests/cpi-executor`, signed by its treasury PDA. The suite runs twice, once with mainnet's feature set and once with every feature active. It covers:
+
+- a build that outgrows its program data;
+- an upgrade with a first IDL, an IDL update that shrinks, and an unchanged IDL;
+- the abort proposal;
+- IDLs larger than one proposal transaction may grow an account, both create and update;
+- transactions executed out of order;
+- the failed-run cleanup;
+- a multisig upgrade authority, with the multisig and otter-verify programs dumped from mainnet: the multisig transactions created from `multisig.json` and approved by two owners, including the program data extensions (with every feature active); every entry executed with the executor's signature, and the upgrade and the verified-build record refused without it; the verified-build record paid by the multisig signer; `check-multisig` on a matching and a tampered entry; the abort through the multisig; the Anchor IDL account updated by the `idl-proposal.yaml` transactions without a resize, with one `IdlResize` from an account holding more lamports than its rent, and with two; `close-buffers --program` closing Anchor IDL buffers, with `sweep --program` keeping the fees of that close until then; an Anchor IDL write that landed while the RPC showed no status for it, which is not written twice; a write whose first send lost its response and whose repeat was refused, which is not signed twice; the plan's checks of the IDL instructions (simulated on chain for the deployed program, and on a local validator without a fee payer; the IDL proposal and idl-abort executed against the build on local validators, in every plan of the multisig scenarios, with one resize step, two, and none; a plan refused for a binary holding only the handlers' names; validator-bonds' Anchor 1.2.1 build answering each handler with 101); `idl-abort.yaml` executed through CPI after the program upgrade, against the upgraded build, closing both IDL buffers and leaving the IDL account's data and lamports; a handoff refused, with the buffer still the proposer's, once the upgrade authority is no longer the one the run proposes for; a handoff that fails when the authority moves while its transaction is in flight; a handoff re-run after its transaction landed, which sends nothing, and one refused when the program data or the Program Metadata IDL changed after the handoff; the handoff's upgrade simulation accepting each build and refusing a buffer of bytes the loader does not take; and, without a validator, an error seen at processed counting as not landed at expiry while a confirmed one fails, the plan refusing an executor that is the multisig or its signer, `verified-build` with an upgrade authority that is not a system account and `close-anchor-idl` with a multisig, the proposal refusing a missing executor, a Program Metadata IDL address holding a buffer, and the source changes from a commit, a tag, a later commit (a rollback) and the verified-build record, and a handoff whose proposer is the upgrade authority. The growth scenarios pad the build with zeros (same executable hash) when it would not outgrow the program they start from, so they hold for any build size.
+
+The instruction encoders reproduce the instructions of an executed validator-bonds proposal. The proposer's extension was also simulated on mainnet, where the local validator lacks the 10,240-byte minimum.
+
+Not covered:
+
+- Only SPL Governance and Serum multisig authorities.
+- An Anchor IDL account that does not exist yet (`idl-account = anchor` updates one only).
+- The tool reaches its own script through `uses: $/actions/program-buffer` (runner 2.336.0+). actionlint 1.7.12 does not know this syntax yet.
+
 ## Other workflows
 
 - [`trivy-scan.yml`](./.github/workflows/trivy-scan.yml) — filesystem vulnerability scan run on this repo.
