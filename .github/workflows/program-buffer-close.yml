@@ -1,0 +1,124 @@
+name: Program buffer close (reusable)
+
+# Closes the buffers the proposer still holds and sweeps its balance, after a lost run.
+
+permissions:
+  contents: read
+
+on:
+  workflow_call:
+    inputs:
+      proposer:
+        description: Public key of the PROGRAM_BUFFER_KEYPAIR environment secret.
+        required: true
+        type: string
+      refund-to:
+        description: Receives the closed buffers' rent and the proposer's balance.
+        required: true
+        type: string
+      program-id:
+        description: >-
+          The program whose Anchor IDL buffers the proposer still holds are closed too (idl-account anchor), and
+          counted as open by the sweep. Empty closes only the BPF loader and Program Metadata buffers.
+        required: false
+        default: ""
+        type: string
+      environment:
+        description: Prefix of the gated environments; the close runs in <prefix>-refund.
+        required: false
+        default: program-buffer
+        type: string
+      cli-image:
+        description: >-
+          Image providing the Solana CLI (solana-verifiable-build 4.0.3). Must be pinned by digest,
+          name@sha256:<64 hex>; a tag fails the run before the job holding the key starts.
+        required: false
+        default: solanafoundation/solana-verifiable-build@sha256:588d0c6f45c2faa4456c7b8279897d8af8c6cd17e9613bb8ddf622a820039eb2
+        type: string
+      rpc-url:
+        description: Mainnet RPC; the PROGRAM_BUFFER_RPC_URL environment secret takes precedence.
+        required: false
+        default: https://api.mainnet-beta.solana.com
+        type: string
+    secrets:
+      PROGRAM_BUFFER_KEYPAIR:
+        required: false
+      PROGRAM_BUFFER_RPC_URL:
+        required: false
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    env:
+      CLI_IMAGE: ${{ inputs.cli-image }}
+    steps:
+      - name: The CLI image is pinned by digest
+        shell: bash
+        run: |
+          if ! [[ "$CLI_IMAGE" =~ ^[^@[:space:]]+@sha256:[0-9a-f]{64}$ ]]; then
+            echo "::error::cli-image '$CLI_IMAGE' is not pinned by digest (name@sha256:<64 hex>)"; exit 1
+          fi
+
+  close:
+    needs: check
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    environment: ${{ format('{0}-refund', inputs.environment) }}
+    container:
+      image: ${{ inputs.cli-image }}
+    env:
+      RPC_URL: ${{ secrets.PROGRAM_BUFFER_RPC_URL || inputs.rpc-url }}
+      PROPOSER: ${{ inputs.proposer }}
+      REFUND_TO: ${{ inputs.refund-to }}
+      PROGRAM_ID: ${{ inputs.program-id }}
+    steps:
+      - name: Check inputs
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$REFUND_TO" =~ ^[1-9A-HJ-NP-Za-km-z]{32,44}$ ]] || { echo "::error::refund-to '$REFUND_TO' is not a public key"; exit 1; }
+          [[ "$REFUND_TO" != "$PROPOSER" ]] || { echo "::error::refund-to must not be the proposer"; exit 1; }
+          [[ -z "$PROGRAM_ID" || "$PROGRAM_ID" =~ ^[1-9A-HJ-NP-Za-km-z]{32,44}$ ]] || { echo "::error::program-id '$PROGRAM_ID' is not a public key"; exit 1; }
+
+      - name: Require the default branch
+        if: github.ref != format('refs/heads/{0}', github.event.repository.default_branch)
+        shell: bash
+        run: |
+          echo "::error::Runs only from the default branch, this run is on $GITHUB_REF"
+          exit 1
+
+      - id: tools
+        uses: $/actions/program-buffer
+        with:
+          signing: true
+
+      - name: Load the proposer key
+        id: key
+        shell: bash
+        env:
+          PB: ${{ steps.tools.outputs.script }}
+          KEYPAIR: ${{ secrets.PROGRAM_BUFFER_KEYPAIR }}
+        run: python3 -I "$PB" load-key --proposer "$PROPOSER" --out "$RUNNER_TEMP/proposer.json"
+
+      - name: Close the proposer's buffers
+        shell: bash
+        env:
+          PB: ${{ steps.tools.outputs.script }}
+        run: |
+          python3 -I "$PB" close-buffers --rpc "$RPC_URL" --keypair "$RUNNER_TEMP/proposer.json" --refund-to "$REFUND_TO" \
+            --program "$PROGRAM_ID"
+
+      - name: Return the proposer's balance
+        if: always() && steps.key.outcome == 'success'
+        shell: bash
+        env:
+          PB: ${{ steps.tools.outputs.script }}
+        run: |
+          python3 -I "$PB" sweep --rpc "$RPC_URL" --keypair "$RUNNER_TEMP/proposer.json" --refund-to "$REFUND_TO" \
+            --program "$PROGRAM_ID"
+
+      - name: Remove the key
+        if: always()
+        shell: bash
+        run: rm -f "$RUNNER_TEMP/proposer.json"
