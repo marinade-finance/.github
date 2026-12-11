@@ -26,6 +26,14 @@ on:
         required: false
         default: ""
         type: string
+      arch:
+        description: >-
+          sBPF version passed as `solana-verify build --arch` (v0 to v3); empty keeps
+          solana-verify's default, v0. Must match the value used in verifiable-build.yml
+          for the same repo, or the two workflows will disagree about the hash.
+        required: false
+        default: ""
+        type: string
       library-name:
         description: >-
           Crate whose .so to build, passed as `solana-verify build
@@ -200,12 +208,20 @@ jobs:
         env:
           BASE_IMAGE: ${{ steps.image.outputs.base-image }}
           LIBRARY_NAME: ${{ inputs.library-name }}
+          ARCH: ${{ inputs.arch }}
           CARGO_ARGS: ${{ inputs.cargo-args }}
         run: |
           set -euo pipefail
           args=(--base-image "$BASE_IMAGE")
           if [[ -n "$LIBRARY_NAME" ]]; then
             args+=(--library-name "$LIBRARY_NAME")
+          fi
+          if [[ -n "$ARCH" ]]; then
+            if [[ ! "$ARCH" =~ ^v[0-3]$ ]]; then
+              echo "::error::The arch input ($ARCH) must be v0, v1, v2 or v3."
+              exit 1
+            fi
+            args+=(--arch "$ARCH")
           fi
           if [[ -n "${CARGO_ARGS//[[:space:]]/}" ]]; then
             # Via a file, not process substitution: the latter hides xargs' exit status, so a
