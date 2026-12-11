@@ -1026,8 +1026,8 @@ def unit_tests():
     def settings(toml: str, *caller: str) -> tuple[subprocess.CompletedProcess, dict]:
         ws = Path(tempfile.mkdtemp(prefix="pb-arch-"))
         (ws / ".github").mkdir()
-        (ws / ".github/program-buffer.toml").write_text(
-            f'library-name = "test_program"\nbase-image = "example/image:1"\n{toml}')
+        image = "" if "base-image" in toml else 'base-image = "example/image:1"\n'
+        (ws / ".github/program-buffer.toml").write_text(f'library-name = "test_program"\n{image}{toml}')
         g = ["git", "-C", str(ws), "-c", "user.name=test", "-c", "user.email=test@example.invalid"]
         subprocess.run(["git", "init", "-q", str(ws)], check=True)
         subprocess.run([*g, "add", "-A"], check=True)
@@ -1048,6 +1048,12 @@ def unit_tests():
     assert out["build-argv"][-2:] == ["--arch", "v2"] and out["source"]["arch"] == "caller", out
     done, _ = settings('arch = "v4"\n')
     assert done.returncode and "must be v0, v1, v2 or v3" in done.stderr, done.stderr
+    done, _ = settings('base-image = "solanafoundation/solana-verifiable-build:3.1.12"\n')
+    assert done.returncode and "arch v3 needs a 4.x base-image" in done.stderr, done.stderr
+    _, out = settings('base-image = "solanafoundation/solana-verifiable-build:3.1.12"\narch = "v0"\n')
+    assert out["build-argv"][-2:] == ["--arch", "v0"], out
+    _, out = settings('base-image = "solanafoundation/solana-verifiable-build:4.0.3"\n')
+    assert out["build-argv"][-2:] == ["--arch", "v3"], out
     _, out = settings('cargo-args = "--features x"\n')
     argv = out["build-argv"]
     assert argv.index("--arch") < argv.index("--") and argv[-2:] == ["--features", "x"], argv

@@ -173,7 +173,7 @@ jobs:
 | `library-name` | — | Crate to build. Required for any workspace whose members are not all SBF-buildable, or `solana-verify` builds the workspace root and fails on the first CLI or client crate |
 | `base-image` | derived from `Cargo.lock` | Build image. Set it when the derived one cannot build the repo |
 | `solana-verify-version` | `0.4.15` | A bump can change the bytecode hash |
-| `arch` | — (solana-verify's `v0`) | `--arch` of `solana-verify build`. Set `v3` once the program is deployed as sBPF v3; changes the hash and needs solana-verify 0.5.1 |
+| `arch` | — (solana-verify's `v0`) | `--arch` of `solana-verify build`. Set `v3` once the program is deployed as sBPF v3; changes the hash and needs a 4.x `base-image` |
 | `cargo-args` | — | Appended after `--`. Needed by programs that bake build-time env into the binary |
 | `verify-onchain` | `true` | Compare the built hash against deployed bytecode; fails on mismatch |
 | `programs-section` | `mainnet` | Which `[programs.<cluster>]` table to read IDs from |
@@ -336,7 +336,7 @@ The write job sends each Anchor `IdlWrite` once per blockhash and, when one expi
 | `library-name` | — | Crate `[lib]` name |
 | `base-image` | derived from `Cargo.lock`'s `solana-program` | Verifiable build image. The run records the digest it pulled; the review's rebuild command and the verified-build record use that digest, so a retagged image cannot change what voters rebuild |
 | `solana-verify-version` | `0.4.15` | A bump can change the hash |
-| `arch` | `v3` | `--arch` of `solana-verify build`. Mainnet deploys only sBPF v3 (SIMD-0500), so a v0 build fails the handoff's upgrade simulation. Needs solana-verify 0.5.1 and a 4.x `base-image`: older images have no v3 target |
+| `arch` | `v3` | `--arch` of `solana-verify build`. Mainnet deploys only sBPF v3 (SIMD-0500), so a v0 build fails the handoff's upgrade simulation. Needs a 4.x `base-image`: older images have no v3 target, and the settings step refuses one |
 | `cargo-args` | — | After `--` of `solana-verify build`; `{commit}`, `{commit_short}` (7 characters) and `{version}` (the library crate's `[package] version`) are substituted, e.g. `--config "env.GIT_REV='{commit_short}'"` |
 | `idl` | `none` | `anchor` runs `anchor idl build` in `anchor-image`; a path takes a committed IDL JSON |
 | `anchor-image` | `solanafoundation/anchor:v<Anchor.toml anchor_version>`; `quay.io/ottersec/anchor` from Anchor 1 (Docker Hub stops at v1.0.0) | Image for `anchor idl build`; its pulled digest goes into the review's IDL command |
