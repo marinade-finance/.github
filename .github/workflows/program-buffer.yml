@@ -66,7 +66,7 @@ on:
         type: boolean
       settings-file:
         description: >-
-          TOML read at `ref` whose keys (library-name, base-image, solana-verify-version, cargo-args,
+          TOML read at `ref` whose keys (library-name, base-image, solana-verify-version, arch, cargo-args,
           idl, anchor-image, idl-rust-toolchain, idl-committed, idl-account) override the inputs of
           the same name; close-anchor-idl is set only there.
         required: false
@@ -84,6 +84,11 @@ on:
         type: string
       solana-verify-version:
         description: solana-verify version; a bump can change the hash.
+        required: false
+        default: ""
+        type: string
+      arch:
+        description: sBPF version for `solana-verify build --arch` (v0 to v3); v3 when empty, the only one mainnet deploys.
         required: false
         default: ""
         type: string
@@ -258,6 +263,7 @@ jobs:
           LIBRARY_NAME: ${{ inputs.library-name }}
           BASE_IMAGE: ${{ inputs.base-image }}
           SOLANA_VERIFY_VERSION: ${{ inputs.solana-verify-version }}
+          ARCH: ${{ inputs.arch }}
           CARGO_ARGS: ${{ inputs.cargo-args }}
           IDL: ${{ inputs.idl }}
           ANCHOR_IMAGE: ${{ inputs.anchor-image }}
@@ -267,7 +273,7 @@ jobs:
         run: |
           python3 -I "$PB" settings --workspace source --file "$SETTINGS_FILE" --out pb/settings.json \
             --library-name="$LIBRARY_NAME" --base-image="$BASE_IMAGE" \
-            --solana-verify-version="$SOLANA_VERIFY_VERSION" --cargo-args="$CARGO_ARGS" \
+            --solana-verify-version="$SOLANA_VERIFY_VERSION" --arch="$ARCH" --cargo-args="$CARGO_ARGS" \
             --idl="$IDL" --anchor-image="$ANCHOR_IMAGE" --idl-rust-toolchain="$IDL_RUST_TOOLCHAIN" \
             --idl-committed="$IDL_COMMITTED" --idl-account="$IDL_ACCOUNT"
 
@@ -373,6 +379,7 @@ jobs:
           LIBRARY_NAME: ${{ inputs.library-name }}
           BASE_IMAGE: ${{ inputs.base-image }}
           SOLANA_VERIFY_VERSION: ${{ inputs.solana-verify-version }}
+          ARCH: ${{ inputs.arch }}
           CARGO_ARGS: ${{ inputs.cargo-args }}
           IDL: ${{ inputs.idl }}
           ANCHOR_IMAGE: ${{ inputs.anchor-image }}
@@ -382,7 +389,7 @@ jobs:
         run: |
           python3 -I "$PB" settings --workspace source --file "$SETTINGS_FILE" --out pb/settings.json \
             --library-name="$LIBRARY_NAME" --base-image="$BASE_IMAGE" \
-            --solana-verify-version="$SOLANA_VERIFY_VERSION" --cargo-args="$CARGO_ARGS" \
+            --solana-verify-version="$SOLANA_VERIFY_VERSION" --arch="$ARCH" --cargo-args="$CARGO_ARGS" \
             --idl="$IDL" --anchor-image="$ANCHOR_IMAGE" --idl-rust-toolchain="$IDL_RUST_TOOLCHAIN" \
             --idl-committed="$IDL_COMMITTED" --idl-account="$IDL_ACCOUNT"
 

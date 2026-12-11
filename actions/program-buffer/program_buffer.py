@@ -1025,7 +1025,7 @@ def canonical_json(raw: bytes) -> str:
 
 
 
-SETTING_KEYS = ("library-name", "base-image", "solana-verify-version", "cargo-args", "idl", "anchor-image",
+SETTING_KEYS = ("library-name", "base-image", "solana-verify-version", "arch", "cargo-args", "idl", "anchor-image",
                 "idl-rust-toolchain", "idl-committed", "close-anchor-idl", "idl-account")
 
 
@@ -1091,6 +1091,15 @@ def cmd_settings(args):
     if not resolved["solana-verify-version"]:
         resolved["solana-verify-version"] = "0.4.15"
 
+    # mainnet deploys only sBPF v3 since SIMD-0500
+    resolved["arch"] = resolved["arch"] or "v3"
+    if resolved["arch"] not in ("v0", "v1", "v2", "v3"):
+        raise Failure(f"arch {resolved['arch']!r} must be v0, v1, v2 or v3")
+    image = re.fullmatch(r"solanafoundation/solana-verifiable-build:(\d+)\..*", resolved["base-image"])
+    if resolved["arch"] == "v3" and image and int(image.group(1)) < 4:
+        raise Failure(f"arch v3 needs a 4.x base-image, {resolved['base-image']} has no v3 target: "
+                      "set base-image, or arch for a cluster that still takes v0")
+
     idl = resolved["idl"] or "none"
     if idl == "anchor" and not resolved["anchor-image"]:
         anchor = tomllib.loads((workspace / "Anchor.toml").read_text()).get("toolchain", {}).get("anchor_version")
@@ -1125,7 +1134,7 @@ def cmd_settings(args):
         raise Failure(f"cargo-args {cargo_args!r}: {e}") from e
 
     build_argv = ["solana-verify", "build", "--library-name", resolved["library-name"],
-                  "--base-image", resolved["base-image"]]
+                  "--base-image", resolved["base-image"], "--arch", resolved["arch"]]
     if cargo_argv:
         build_argv += ["--", *cargo_argv]
     out = {**resolved, "cargo-args": cargo_args, "cargo-argv": cargo_argv, "commit": commit,

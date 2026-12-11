@@ -31,6 +31,7 @@ import base64
 import hashlib
 import json
 import os
+import shlex
 import shutil
 import struct
 import subprocess
@@ -1021,6 +1022,44 @@ def unit_tests():
     assert result.returncode and "unknown key(s) ['multisig-tool']" in result.stderr, result.stderr
     shutil.rmtree(workspace)
     print("unit: a settings file with the removed multisig-tool key is refused")
+
+    def settings(toml: str, *caller: str) -> tuple[subprocess.CompletedProcess, dict]:
+        ws = Path(tempfile.mkdtemp(prefix="pb-arch-"))
+        (ws / ".github").mkdir()
+        image = "" if "base-image" in toml else 'base-image = "example/image:1"\n'
+        (ws / ".github/program-buffer.toml").write_text(f'library-name = "test_program"\n{image}{toml}')
+        g = ["git", "-C", str(ws), "-c", "user.name=test", "-c", "user.email=test@example.invalid"]
+        subprocess.run(["git", "init", "-q", str(ws)], check=True)
+        subprocess.run([*g, "add", "-A"], check=True)
+        subprocess.run([*g, "commit", "-q", "-m", "settings"], check=True)
+        done = subprocess.run([sys.executable, "-I", TOOL, "settings", "--workspace", str(ws), "--file",
+                               ".github/program-buffer.toml", "--out", str(ws / "settings.json"), *caller],
+                              text=True, capture_output=True, check=False)
+        out = json.loads((ws / "settings.json").read_text()) if done.returncode == 0 else {}
+        shutil.rmtree(ws)
+        return done, out
+
+    _, out = settings("")
+    assert out["build-argv"][-4:] == ["--base-image", "example/image:1", "--arch", "v3"], out["build-argv"]
+    assert (out["arch"], out["source"]["arch"]) == ("v3", "derived"), out
+    _, out = settings('arch = "v0"\n', "--arch=v2")
+    assert out["build-argv"][-2:] == ["--arch", "v0"] and out["source"]["arch"] == "file", out
+    _, out = settings("", "--arch=v2")
+    assert out["build-argv"][-2:] == ["--arch", "v2"] and out["source"]["arch"] == "caller", out
+    done, _ = settings('arch = "v4"\n')
+    assert done.returncode and "must be v0, v1, v2 or v3" in done.stderr, done.stderr
+    done, _ = settings('base-image = "solanafoundation/solana-verifiable-build:3.1.12"\n')
+    assert done.returncode and "arch v3 needs a 4.x base-image" in done.stderr, done.stderr
+    _, out = settings('base-image = "solanafoundation/solana-verifiable-build:3.1.12"\narch = "v0"\n')
+    assert out["build-argv"][-2:] == ["--arch", "v0"], out
+    _, out = settings('base-image = "solanafoundation/solana-verifiable-build:4.0.3"\n')
+    assert out["build-argv"][-2:] == ["--arch", "v3"], out
+    _, out = settings('cargo-args = "--features x"\n')
+    argv = out["build-argv"]
+    assert argv.index("--arch") < argv.index("--") and argv[-2:] == ["--features", "x"], argv
+    pinned = pb.pinned_build_argv({**out, "base-image-digest": "example/image@sha256:abc"})
+    assert "--arch v3 -- --features x" in shlex.join(pinned) and "example/image@sha256:abc" in pinned, pinned
+    print("unit: arch defaults to v3, the file wins over the caller, and the voters' command carries it")
 
     # the write job's proposal refusals, made by the plan first so that a dry run fails; no RPC is reached
     work = Path(tempfile.mkdtemp(prefix="pb-unit-"))
