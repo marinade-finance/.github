@@ -1050,9 +1050,13 @@ def unit_tests():
     assert done.returncode and "must be v0, v1, v2 or v3" in done.stderr, done.stderr
     done, _ = settings('base-image = "solanafoundation/solana-verifiable-build:3.1.12"\n')
     assert done.returncode and "arch v3 needs a 4.x base-image" in done.stderr, done.stderr
+    done, _ = settings('base-image = "docker.io/solanafoundation/solana-verifiable-build:3.1.12"\n')
+    assert done.returncode and "arch v3 needs a 4.x base-image" in done.stderr, done.stderr
     for legacy in ("3.1.12", "2.1.21"):
         _, out = settings(f'base-image = "solanafoundation/solana-verifiable-build:{legacy}"\narch = "v0"\n')
         assert "--arch" not in out["build-argv"] and out["arch"] == "v0", out
+    _, out = settings('base-image = "docker.io/solanafoundation/solana-verifiable-build:2.1.21"\narch = "v0"\n')
+    assert "--arch" not in out["build-argv"], out
     _, out = settings('base-image = "solanafoundation/solana-verifiable-build:4.0.3"\narch = "v0"\n')
     assert out["build-argv"][-2:] == ["--arch", "v0"], out
     _, out = settings('base-image = "solanafoundation/solana-verifiable-build:4.0.3"\n')

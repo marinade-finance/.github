@@ -1095,7 +1095,8 @@ def cmd_settings(args):
     resolved["arch"] = resolved["arch"] or "v3"
     if resolved["arch"] not in ("v0", "v1", "v2", "v3"):
         raise Failure(f"arch {resolved['arch']!r} must be v0, v1, v2 or v3")
-    image = re.fullmatch(r"solanafoundation/solana-verifiable-build:(\d+)\..*", resolved["base-image"])
+    image = re.fullmatch(r"solanafoundation/solana-verifiable-build:(\d+)\..*",
+                         docker_repository(resolved["base-image"]))
     legacy_image = bool(image) and int(image.group(1)) < 4
     if resolved["arch"] == "v3" and legacy_image:
         raise Failure(f"arch v3 needs a 4.x base-image, {resolved['base-image']} has no v3 target: "
