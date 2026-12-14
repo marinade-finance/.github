@@ -336,7 +336,7 @@ The write job sends each Anchor `IdlWrite` once per blockhash and, when one expi
 | `library-name` | — | Crate `[lib]` name |
 | `base-image` | derived from `Cargo.lock`'s `solana-program` | Verifiable build image. The run records the digest it pulled; the review's rebuild command and the verified-build record use that digest, so a retagged image cannot change what voters rebuild |
 | `solana-verify-version` | `0.4.15` | A bump can change the hash |
-| `arch` | `v3` | `--arch` of `solana-verify build`. Mainnet deploys only sBPF v3 (SIMD-0500), so a v0 build fails the handoff's upgrade simulation. Needs a 4.x `base-image`: older images have no v3 target, and the settings step refuses one |
+| `arch` | `v3` | `--arch` of `solana-verify build`. Mainnet deploys only sBPF v3 (SIMD-0500), so a v0 build fails the handoff's upgrade simulation. Needs a 4.x `base-image`: older images have no v3 target, and the settings step refuses one. `v0` on an older image omits `--arch`, which cargo-build-sbf 2.1 and early 2.2 reject |
 | `cargo-args` | — | After `--` of `solana-verify build`; `{commit}`, `{commit_short}` (7 characters) and `{version}` (the library crate's `[package] version`) are substituted, e.g. `--config "env.GIT_REV='{commit_short}'"` |
 | `idl` | `none` | `anchor` runs `anchor idl build` in `anchor-image`; a path takes a committed IDL JSON |
 | `anchor-image` | `solanafoundation/anchor:v<Anchor.toml anchor_version>`; `quay.io/ottersec/anchor` from Anchor 1 (Docker Hub stops at v1.0.0) | Image for `anchor idl build`; its pulled digest goes into the review's IDL command |

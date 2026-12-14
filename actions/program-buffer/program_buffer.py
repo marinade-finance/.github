@@ -1096,7 +1096,8 @@ def cmd_settings(args):
     if resolved["arch"] not in ("v0", "v1", "v2", "v3"):
         raise Failure(f"arch {resolved['arch']!r} must be v0, v1, v2 or v3")
     image = re.fullmatch(r"solanafoundation/solana-verifiable-build:(\d+)\..*", resolved["base-image"])
-    if resolved["arch"] == "v3" and image and int(image.group(1)) < 4:
+    legacy_image = bool(image) and int(image.group(1)) < 4
+    if resolved["arch"] == "v3" and legacy_image:
         raise Failure(f"arch v3 needs a 4.x base-image, {resolved['base-image']} has no v3 target: "
                       "set base-image, or arch for a cluster that still takes v0")
 
@@ -1134,7 +1135,10 @@ def cmd_settings(args):
         raise Failure(f"cargo-args {cargo_args!r}: {e}") from e
 
     build_argv = ["solana-verify", "build", "--library-name", resolved["library-name"],
-                  "--base-image", resolved["base-image"], "--arch", resolved["arch"]]
+                  "--base-image", resolved["base-image"]]
+    # cargo-build-sbf 2.1 and early 2.2 reject --arch v0; every pre-4.x default is the v0 target
+    if not (resolved["arch"] == "v0" and legacy_image):
+        build_argv += ["--arch", resolved["arch"]]
     if cargo_argv:
         build_argv += ["--", *cargo_argv]
     out = {**resolved, "cargo-args": cargo_args, "cargo-argv": cargo_argv, "commit": commit,
