@@ -2787,7 +2787,7 @@ def proposal_section(payloads: dict, gov: dict, refund_to: str, review: bool, pr
         note + f"Governance `{gov.get('governance', '')}` (council). Manifests: `{artifact}` artifact. "
         "[spl-governance-cli](https://github.com/marinade-finance/spl-governance-cli) 2.x "
         "(`main`; `pnpm install && pnpm build`). `<WALLET>` must own, or be the delegate of, a council token "
-        "owner record with a deposit; a hardware wallet is `usb://ledger` or `usb://trezor?key=0/0` "
+        "owner record with a deposit; a hardware wallet is `usb://ledger` or `'usb://trezor?key=0/0'` "
         "(`44'/501'/0'/0'`, the path wallets use; bare `usb://trezor` derives another address):",
         "",
         "```bash",
