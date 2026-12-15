@@ -1007,6 +1007,15 @@ def unit_tests():
         assert "failed" in str(e), e
     print("unit: a processed error expires unconfirmed, a confirmed one fails")
 
+    gov_program = pb.Keypair.generate().pubkey
+    entry = {"label": "upgrade", "base64": "AA=="}
+    lines = pb.proposal_section({"upgrade": [[entry]], "abort": [[entry]]},
+                                {"governance": "G", "governance_program": gov_program, "realm": "R"}, "F", False)
+    commands = [line for line in lines if line.startswith("pnpm cli ")]
+    assert len(commands) == 4 and all(f" --program-id {gov_program} " in c for c in commands), commands
+    assert not any("usb://ledger" in c for c in commands), commands
+    print("unit: the proposal commands name the governance program and leave the wallet to the signer")
+
     # multisig-tool is gone (spl-governance-cli carries the owners' commands): a file that still sets it is refused
     workspace = Path(tempfile.mkdtemp(prefix="pb-settings-"))
     (workspace / ".github").mkdir()

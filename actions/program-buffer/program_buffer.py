@@ -237,7 +237,9 @@ class Rpc:
         delay = 1.0
         for attempt in range(attempts):
             try:
-                req = urllib.request.Request(self.url, body, {"content-type": "application/json"})
+                # Cloudflare-fronted RPCs answer 403 to urllib's default user agent
+                req = urllib.request.Request(self.url, body, {"content-type": "application/json",
+                                                              "user-agent": "program-buffer/1"})
                 with urllib.request.urlopen(req, timeout=60) as resp:
                     reply = json.load(resp)
             except (urllib.error.URLError, TimeoutError, ConnectionError, json.JSONDecodeError) as e:
@@ -2778,17 +2780,21 @@ def proposal_section(payloads: dict, gov: dict, refund_to: str, review: bool, pr
                      abort_name: str = "abort.yaml", key: str = "upgrade", note: str = "",
                      abort_note: str = "") -> list[str]:
     artifact = "program-buffer-review" if review else "program-buffer-proposal"
+    cli = f"pnpm cli -u {MAINNET_RPC} --program-id {gov.get('governance_program') or SPL_GOVERNANCE}"
     lines = [
         f"## {title}" + (" (create it only after the handoff)" if review else ""),
         "",
         note + f"Governance `{gov.get('governance', '')}` (council). Manifests: `{artifact}` artifact. "
         "[spl-governance-cli](https://github.com/marinade-finance/spl-governance-cli) 2.x "
-        "(`main`; `pnpm install && pnpm build`):",
+        "(`main`; `pnpm install && pnpm build`). `<WALLET>` must own, or be the delegate of, a council token "
+        "owner record with a deposit; a hardware wallet is `usb://ledger` or `usb://trezor?key=0/0` "
+        "(`44'/501'/0'/0'`, the path wallets use; bare `usb://trezor` derives another address):",
         "",
         "```bash",
-        f"pnpm cli -u {MAINNET_RPC} -k usb://ledger proposal create-batch {manifest_name}",
-        f"pnpm cli -u {MAINNET_RPC} proposal show <PROPOSAL>",
-        f"pnpm cli -u {MAINNET_RPC} -k usb://ledger proposal sign-off <PROPOSAL>",
+        f"{cli} -k <WALLET> --simulate proposal create-batch {manifest_name}",
+        f"{cli} -k <WALLET> proposal create-batch {manifest_name}",
+        f"{cli} proposal show <PROPOSAL>",
+        f"{cli} -k <WALLET> proposal sign-off <PROPOSAL>",
         "```",
         "",
         "Execute the transactions in order. A single-instruction one also fits [Realms]"
