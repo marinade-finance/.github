@@ -1169,13 +1169,22 @@ def unit_tests():
             subprocess.run([*git, "tag", "v1"], check=True)
     deployed = subprocess.run([*git, "rev-parse", "v1"], check=True, capture_output=True, text=True).stdout.strip()
 
-    def diff(base: str, record: dict | None = None) -> tuple[subprocess.CompletedProcess, dict | None]:
+    api = work / "api"
+
+    def pulls(commit: str, *prs: dict):
+        path = api / "repos" / "example" / "repo" / "commits" / commit / "pulls"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        pb.write_json(str(path), list(prs))
+
+    def diff(base: str, record: dict | None = None,
+             workspace: Path = repo) -> tuple[subprocess.CompletedProcess, dict | None]:
         out = work / "source-diff.json"
         out.unlink(missing_ok=True)
         pb.write_json(str(work / "onchain-vb.json"), {"verified_build": {"record": record} if record else {}})
-        result = subprocess.run([sys.executable, "-I", TOOL, "source-diff", "--workspace", str(repo), "--onchain",
+        result = subprocess.run([sys.executable, "-I", TOOL, "source-diff", "--workspace", str(workspace), "--onchain",
                                  str(work / "onchain-vb.json"), f"--base={base}", "--repository", "example/repo",
-                                 "--out", str(out)], text=True, capture_output=True, check=False)
+                                 "--github-api", api.as_uri(), "--out", str(out)],
+                                text=True, capture_output=True, check=False)
         return result, pb.read_json(str(out)) if out.is_file() else None
 
     for base, record, origin in (("v1", None, "deployed-ref"), (deployed, None, "deployed-ref"),
@@ -1211,6 +1220,62 @@ def unit_tests():
     assert [c.split(" ", 1)[1] for c in found["dropped"]] == ["later commit"], found
     lines = "\n".join(pb.source_changes_lines(found, "example/repo"))
     assert f"compare/{found['from']}..{found['to']})" in lines and "removes these 1 commit(s)" in lines, lines
+    assert found["merged"] is None and "are not read from GitHub" in result.stderr, result.stderr
+    # a deployed-ref inside a PR that main squash-merged and whose branch is deleted: only refs/pull/N/head has it
+    upstream = work / "upstream"
+    up = ["git", "-C", str(upstream), "-c", "user.name=test", "-c", "user.email=test@example.invalid"]
+    subprocess.run(["git", "init", "-q", "-b", "main", str(upstream)], check=True)
+
+    def commit(subject: str, file: str) -> str:
+        (upstream / f"{file}.rs").write_text(f"// {file}\n")
+        subprocess.run([*up, "add", "-A"], check=True)
+        subprocess.run([*up, "commit", "-q", "-m", subject], check=True)
+        return subprocess.run([*up, "rev-parse", "HEAD"], check=True, capture_output=True, text=True).stdout.strip()
+
+    commit("base commit", "base_commit")
+    subprocess.run([*up, "checkout", "-q", "-b", "pr"], check=True)
+    pr_one = commit("pr one", "pr_one")
+    pr_head = commit("pr two", "pr_two")
+    subprocess.run([*up, "checkout", "-q", "main"], check=True)
+    subprocess.run([*up, "update-ref", "refs/pull/7/head", "pr"], check=True)
+    subprocess.run([*up, "merge", "-q", "--squash", "pr"], check=True, capture_output=True)
+    subprocess.run([*up, "commit", "-q", "-m", "squash pr (#7)"], check=True)
+    squashed = subprocess.run([*up, "rev-parse", "HEAD"], check=True, capture_output=True, text=True).stdout.strip()
+    subprocess.run([*up, "branch", "-q", "-D", "pr"], check=True)
+    commit("main two", "main_two")
+    subprocess.run([*up, "checkout", "-q", "-b", "open"], check=True)
+    open_one = commit("open one", "open_one")
+    subprocess.run([*up, "update-ref", "refs/pull/9/head", "open"], check=True)
+    subprocess.run([*up, "checkout", "-q", "main"], check=True)
+    clone = work / "clone"
+    subprocess.run(["git", "clone", "-q", upstream.as_uri(), str(clone)], check=True)
+    pulls(pr_head, {"number": 7, "merged_at": "2026-01-01T00:00:00Z", "merge_commit_sha": squashed})
+    result, found = diff(pr_head, workspace=clone)
+    assert result.returncode == 0 and found and not found["ancestor"] and found["dropped"] == [], result.stderr
+    assert found["merged"] == {"pr": 7, "commit": squashed, "same_tree": True, "stat": []}, found
+    assert [c.split(" ", 1)[1] for c in found["commits"]] == ["main two", "squash pr (#7)"], found["commits"]
+    lines = "\n".join(pb.source_changes_lines(found, "example/repo"))
+    assert (f"`{pr_head}` is a commit of PR #7, which GitHub merged as `{squashed[:7]}` with the same tree." in lines
+            and "removes these" not in lines), lines
+    # a commit inside the PR: the merge also holds the PR's later commits
+    pulls(pr_one, {"number": 7, "merged_at": "2026-01-01T00:00:00Z", "merge_commit_sha": squashed})
+    result, found = diff(pr_one, workspace=clone)
+    assert result.returncode == 0 and found and found["dropped"] == [], result.stderr
+    merged = found["merged"]
+    assert (merged["pr"], merged["commit"], merged["same_tree"]) == (7, squashed, False), found
+    assert any("pr_two.rs" in row for row in merged["stat"]), merged
+    lines = "\n".join(pb.source_changes_lines(found, "example/repo"))
+    assert (f"merged as `{squashed[:7]}`, a tree that differs from it in:" in lines and "pr_two.rs" in lines
+            and f"Files changed from `{pr_one}` to the built commit:" in lines and "removes these" not in lines), lines
+    # an unmerged PR, and a merge GitHub records outside the build, still warn
+    pulls(open_one, {"number": 9, "merged_at": None, "merge_commit_sha": open_one})
+    result, found = diff(open_one, workspace=clone)
+    assert result.returncode == 0 and found and found["merged"] is None, result.stderr
+    assert [c.split(" ", 1)[1] for c in found["dropped"]] == ["open one"], found
+    pulls(open_one, {"number": 9, "merged_at": "2026-01-01T00:00:00Z", "merge_commit_sha": open_one})
+    result, found = diff(open_one, workspace=clone)
+    assert result.returncode == 0 and found and found["merged"] is None, result.stderr
+    assert "removes these 1 commit(s)" in "\n".join(pb.source_changes_lines(found, "example/repo"))
     # a proposer that is the upgrade authority itself has nothing to hand off
     same = pb.Keypair.generate()
     same.save(str(work / "same.json"))
@@ -1226,7 +1291,8 @@ def unit_tests():
         assert "is the upgrade authority: there is nothing to hand off" in str(e), e
     shutil.rmtree(work)
     print("unit: source changes from a tag, a commit, a later commit (rollback) and the verified-build record's "
-          "commit; an unknown deployed-ref fails, an unknown record commit only warns; a proposer that is the "
+          "commit; a commit of a PR GitHub merged into the build is recognised, its deleted branch fetched from "
+          "the PR head, while an unmerged PR or a merge outside the build still warns; an unknown deployed-ref fails, an unknown record commit only warns; a proposer that is the "
           "upgrade authority is refused")
 
 

@@ -1339,14 +1339,39 @@ def cmd_source_diff(args):
         log("no deployed-ref, and no verified-build record of this repository: no source changes listed")
         return
     git = ["git", "-C", args.workspace]
-    found = None
-    # a branch of the checkout is only origin/<branch>
-    for name in ([] if base.startswith("-") else [base, f"origin/{base}"]):
-        found = subprocess.run([*git, "rev-parse", "--verify", "--quiet", f"{name}^{{commit}}"], capture_output=True,
-                               text=True, check=False)
-        if not found.returncode:
-            break
-    if found is None or found.returncode:
+
+    def resolve() -> str:
+        # a branch of the checkout is only origin/<branch>
+        for name in ([] if base.startswith("-") else [base, f"origin/{base}"]):
+            found = subprocess.run([*git, "rev-parse", "--verify", "--quiet", f"{name}^{{commit}}"],
+                                   capture_output=True, text=True, check=False)
+            if not found.returncode:
+                return found.stdout.strip()
+        return ""
+
+    def merged_pr(commit: str) -> dict | None:
+        """The merged PR GitHub lists for `commit`; refs/pull heads are anyone's, GitHub's merge record is not."""
+        url = f"{args.github_api}/repos/{args.repository}/commits/{commit}/pulls"
+        request = urllib.request.Request(url, headers={"accept": "application/vnd.github+json",
+                                                       "user-agent": "program-buffer/1"})
+        try:
+            with urllib.request.urlopen(request, timeout=30) as resp:
+                pulls = json.load(resp)
+        except (OSError, ValueError) as e:
+            annotate("warning", f"the PRs of {commit} are not read from GitHub, a squash-merged deployed-ref is not "
+                     f"recognised: {e}", "Source changes")
+            return None
+        return next((p for p in pulls if p.get("merged_at") and p.get("merge_commit_sha")), None)
+
+    start, pr = resolve(), None
+    if not start and re.fullmatch(r"[0-9a-fA-F]{7,40}", base):
+        # a commit of a merged PR whose branch is deleted is reachable only from the PR head
+        pr = merged_pr(base)
+        if pr:
+            subprocess.run([*git, "fetch", "--quiet", "--no-tags", "origin", f"refs/pull/{pr['number']}/head"],
+                           check=False, capture_output=True, env={**os.environ, "GIT_TERMINAL_PROMPT": "0"})
+            start = resolve()
+    if not start:
         message = f"{origin} {base!r} is not a commit of the built repository"
         if args.base:
             raise Failure(message)
@@ -1356,12 +1381,21 @@ def cmd_source_diff(args):
     def out(*argv: str) -> str:
         return subprocess.run([*git, *argv], check=True, capture_output=True, text=True).stdout
 
-    start, head = found.stdout.strip(), out("rev-parse", "HEAD").strip()
-    ancestor = subprocess.run([*git, "merge-base", "--is-ancestor", start, head], check=False).returncode == 0
+    def is_ancestor(commit: str, of: str) -> bool:
+        return subprocess.run([*git, "merge-base", "--is-ancestor", commit, of], check=False,
+                              capture_output=True).returncode == 0
+
+    head = out("rev-parse", "HEAD").strip()
+    ancestor, merged = is_ancestor(start, head), None
+    if not ancestor:
+        pr = pr or merged_pr(start)
+        if pr and is_ancestor(pr["merge_commit_sha"], head):
+            stat = out("diff", "--stat=100", start, pr["merge_commit_sha"]).splitlines()
+            merged = {"pr": pr["number"], "commit": pr["merge_commit_sha"], "same_tree": not stat, "stat": stat}
     write_json(args.out, {"base": base, "origin": origin, "from": start, "to": head, "ancestor": ancestor,
                           "commits": out("log", "--format=%h %s", f"{start}..{head}").splitlines(),
-                          "dropped": out("log", "--format=%h %s", f"{head}..{start}").splitlines(),
-                          "stat": out("diff", "--stat=100", start, head).splitlines()})
+                          "dropped": [] if merged else out("log", "--format=%h %s", f"{head}..{start}").splitlines(),
+                          "merged": merged, "stat": out("diff", "--stat=100", start, head).splitlines()})
     log(f"source changes from {base} ({start}) to {head} written to {args.out}")
 
 
@@ -1370,6 +1404,10 @@ def source_changes_lines(diff: dict, repository: str) -> list[str]:
         rows = [r.replace("```", "'''") for r in rows]
         more = [f"... {len(rows) - shown} more"] if len(rows) > shown else []
         return ["```text", *rows[:shown], *more, "```"]
+
+    def stat(rows: list[str]) -> list[str]:
+        # the last line is the summary, kept however many files changed
+        return text(rows[:-1], SOURCE_STAT_SHOWN)[:-1] + [rows[-1], "```", ""]
 
     # two dots: the diff of the two commits, as the diffstat, which a rollback's merge base would hide
     compare = f"https://github.com/{repository}/compare/{diff['from']}..{diff['to']}"
@@ -1383,9 +1421,14 @@ def source_changes_lines(diff: dict, repository: str) -> list[str]:
         lines += [(f"`{diff['base']}` is not an ancestor of the built commit (a rollback, or another branch): the "
                    f"upgrade also removes these {len(diff['dropped'])} commit(s), which the build lacks:"), ""]
         lines += text(diff["dropped"], SOURCE_COMMITS_SHOWN) + [""]
+    if merged := diff.get("merged"):
+        merge = f"`{diff['base']}` is a commit of PR #{merged['pr']}, which GitHub merged as `{merged['commit'][:7]}`"
+        if merged["same_tree"]:
+            lines += [f"{merge} with the same tree.", ""]
+        else:
+            lines += [f"{merge}, a tree that differs from it in:", ""] + stat(merged["stat"])
     if diff["stat"]:
-        # the last line is the summary, kept however many files changed
-        lines += text(diff["stat"][:-1], SOURCE_STAT_SHOWN)[:-1] + [diff["stat"][-1], "```", ""]
+        lines += [f"Files changed from `{diff['base']}` to the built commit:", ""] + stat(diff["stat"])
     return lines
 
 
@@ -3282,6 +3325,7 @@ def main(argv=None):
     c.add_argument("--onchain", required=True, help="its verified-build record's commit, when --base is empty")
     c.add_argument("--base", default="", help="deployed-ref: the commit or tag of the deployed release")
     c.add_argument("--repository", required=True)
+    c.add_argument("--github-api", default="https://api.github.com", help="the PRs of the deployed commit")
     c.add_argument("--out", required=True)
 
     c = command("onchain", cmd_onchain, rpc=True)
