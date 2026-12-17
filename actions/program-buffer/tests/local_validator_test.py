@@ -1169,11 +1169,12 @@ def unit_tests():
             subprocess.run([*git, "tag", "v1"], check=True)
     deployed = subprocess.run([*git, "rev-parse", "v1"], check=True, capture_output=True, text=True).stdout.strip()
 
-    def diff(base: str, record: dict | None = None) -> tuple[subprocess.CompletedProcess, dict | None]:
+    def diff(base: str, record: dict | None = None,
+             workspace: Path = repo) -> tuple[subprocess.CompletedProcess, dict | None]:
         out = work / "source-diff.json"
         out.unlink(missing_ok=True)
         pb.write_json(str(work / "onchain-vb.json"), {"verified_build": {"record": record} if record else {}})
-        result = subprocess.run([sys.executable, "-I", TOOL, "source-diff", "--workspace", str(repo), "--onchain",
+        result = subprocess.run([sys.executable, "-I", TOOL, "source-diff", "--workspace", str(workspace), "--onchain",
                                  str(work / "onchain-vb.json"), f"--base={base}", "--repository", "example/repo",
                                  "--out", str(out)], text=True, capture_output=True, check=False)
         return result, pb.read_json(str(out)) if out.is_file() else None
@@ -1211,6 +1212,66 @@ def unit_tests():
     assert [c.split(" ", 1)[1] for c in found["dropped"]] == ["later commit"], found
     lines = "\n".join(pb.source_changes_lines(found, "example/repo"))
     assert f"compare/{found['from']}..{found['to']})" in lines and "removes these 1 commit(s)" in lines, lines
+    assert found["merged"] is None and "the PR heads are not fetched" in result.stderr, result.stderr
+    # a deployed-ref inside a PR that main squash-merged, as GitHub serves the PR heads to a clone
+    upstream = work / "upstream"
+    up = ["git", "-C", str(upstream), "-c", "user.name=test", "-c", "user.email=test@example.invalid"]
+    subprocess.run(["git", "init", "-q", "-b", "main", str(upstream)], check=True)
+
+    def commit(subject: str, file: str | None = None) -> str:
+        if file:
+            (upstream / f"{file}.rs").write_text(f"// {file}\n")
+        subprocess.run([*up, "add", "-A"], check=True)
+        subprocess.run([*up, "commit", "-q", "-m", subject], check=True)
+        return subprocess.run([*up, "rev-parse", "HEAD"], check=True, capture_output=True, text=True).stdout.strip()
+
+    def squash(branch: str, pr: int, subject: str, extra: str | None = None) -> str:
+        subprocess.run([*up, "update-ref", f"refs/pull/{pr}/head", branch], check=True)
+        subprocess.run([*up, "merge", "-q", "--squash", branch], check=True, capture_output=True)
+        return commit(subject, extra)
+
+    commit("base commit", "base_commit")
+    subprocess.run([*up, "checkout", "-q", "-b", "pr"], check=True)
+    pr_one = commit("pr one", "pr_one")
+    commit("pr two", "pr_two")
+    subprocess.run([*up, "checkout", "-q", "main"], check=True)
+    commit("main one", "main_one")
+    subprocess.run([*up, "checkout", "-q", "pr"], check=True)
+    subprocess.run([*up, "merge", "-q", "--no-edit", "main"], check=True)
+    subprocess.run([*up, "checkout", "-q", "main"], check=True)
+    squashed = squash("pr", 7, "squash pr (#7)")
+    subprocess.run([*up, "checkout", "-q", "-b", "pr2"], check=True)
+    second_one = commit("second one", "second_one")
+    commit("second two", "second_two")
+    subprocess.run([*up, "checkout", "-q", "main"], check=True)
+    retitled = squash("pr2", 8, "second pr (#8)", "extra")
+    commit("main two", "main_two")
+    subprocess.run([*up, "checkout", "-q", "-b", "open"], check=True)
+    open_one = commit("open one", "open_one")
+    subprocess.run([*up, "update-ref", "refs/pull/9/head", "open"], check=True)
+    subprocess.run([*up, "checkout", "-q", "main"], check=True)
+    clone = work / "clone"
+    subprocess.run(["git", "clone", "-q", str(upstream), str(clone)], check=True)
+    result, found = diff(pr_one, workspace=clone)
+    assert result.returncode == 0 and found and not found["ancestor"] and found["dropped"] == [], result.stderr
+    assert found["merged"] == {"pr": 7, "commit": squashed, "same_tree": True, "stat": []}, found
+    assert [c.split(" ", 1)[1] for c in found["commits"]] == [
+        "main two", "second pr (#8)", "squash pr (#7)", "main one"], found["commits"]
+    lines = "\n".join(pb.source_changes_lines(found, "example/repo"))
+    assert (f"`{pr_one}` is a commit of PR #7, merged as `{squashed[:7]}` (same tree as the PR head)." in lines
+            and "removes these" not in lines), lines
+    result, found = diff(second_one, workspace=clone)
+    assert result.returncode == 0 and found and found["dropped"] == [], result.stderr
+    merged = found["merged"]
+    assert (merged["pr"], merged["commit"], merged["same_tree"]) == (8, retitled, False), found
+    assert any("extra.rs" in row for row in merged["stat"]), merged
+    lines = "\n".join(pb.source_changes_lines(found, "example/repo"))
+    assert (f"PR #8, merged as `{retitled[:7]}` by subject, contents differ:" in lines and "extra.rs" in lines
+            and "removes these" not in lines), lines
+    result, found = diff(open_one, workspace=clone)
+    assert result.returncode == 0 and found and found["merged"] is None, result.stderr
+    assert [c.split(" ", 1)[1] for c in found["dropped"]] == ["open one"], found
+    assert "removes these 1 commit(s)" in "\n".join(pb.source_changes_lines(found, "example/repo"))
     # a proposer that is the upgrade authority itself has nothing to hand off
     same = pb.Keypair.generate()
     same.save(str(work / "same.json"))
@@ -1226,7 +1287,8 @@ def unit_tests():
         assert "is the upgrade authority: there is nothing to hand off" in str(e), e
     shutil.rmtree(work)
     print("unit: source changes from a tag, a commit, a later commit (rollback) and the verified-build record's "
-          "commit; an unknown deployed-ref fails, an unknown record commit only warns; a proposer that is the "
+          "commit; a commit of a squash-merged PR is recognised by tree, else by its (#N) subject, an unmerged PR "
+          "still warns; an unknown deployed-ref fails, an unknown record commit only warns; a proposer that is the "
           "upgrade authority is refused")
 
 

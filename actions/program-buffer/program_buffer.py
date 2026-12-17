@@ -1356,12 +1356,36 @@ def cmd_source_diff(args):
     def out(*argv: str) -> str:
         return subprocess.run([*git, *argv], check=True, capture_output=True, text=True).stdout
 
+    def squash_merge(start: str, head: str) -> dict | None:
+        """The built commit that merged a PR containing `start`: same tree as the PR head, else its `(#N)` subject."""
+        fetched = subprocess.run([*git, "fetch", "--quiet", "--no-tags", "origin",
+                                  "+refs/pull/*/head:refs/remotes/pull/*"], check=False, capture_output=True,
+                                 text=True, env={**os.environ, "GIT_TERMINAL_PROMPT": "0"})
+        if fetched.returncode:
+            reason = (fetched.stderr.strip().splitlines() or ["no output"])[-1]
+            log(f"the PR heads are not fetched, a squash-merged deployed-ref is not recognised: {reason}")
+        refs = out("for-each-ref", "--contains", start, "--format=%(refname:lstrip=3) %(tree)", "refs/remotes/pull")
+        prs = sorted((int(n), tree) for n, tree in (row.split(" ") for row in refs.splitlines()))
+        history = [row.split(" ", 2) for row in
+                   out("log", "--first-parent", "--reverse", "--format=%H %T %s", f"{start}..{head}").splitlines()]
+        for commit, tree, _ in history:
+            for n, pr_tree in prs:
+                if tree == pr_tree:
+                    return {"pr": n, "commit": commit, "same_tree": True, "stat": []}
+        for commit, _, subject in history:
+            for n, _ in prs:
+                if subject.endswith(f"(#{n})"):
+                    return {"pr": n, "commit": commit, "same_tree": False,
+                            "stat": out("diff", "--stat=100", start, commit).splitlines()}
+        return None
+
     start, head = found.stdout.strip(), out("rev-parse", "HEAD").strip()
     ancestor = subprocess.run([*git, "merge-base", "--is-ancestor", start, head], check=False).returncode == 0
+    merged = None if ancestor else squash_merge(start, head)
     write_json(args.out, {"base": base, "origin": origin, "from": start, "to": head, "ancestor": ancestor,
                           "commits": out("log", "--format=%h %s", f"{start}..{head}").splitlines(),
-                          "dropped": out("log", "--format=%h %s", f"{head}..{start}").splitlines(),
-                          "stat": out("diff", "--stat=100", start, head).splitlines()})
+                          "dropped": [] if merged else out("log", "--format=%h %s", f"{head}..{start}").splitlines(),
+                          "merged": merged, "stat": out("diff", "--stat=100", start, head).splitlines()})
     log(f"source changes from {base} ({start}) to {head} written to {args.out}")
 
 
@@ -1370,6 +1394,10 @@ def source_changes_lines(diff: dict, repository: str) -> list[str]:
         rows = [r.replace("```", "'''") for r in rows]
         more = [f"... {len(rows) - shown} more"] if len(rows) > shown else []
         return ["```text", *rows[:shown], *more, "```"]
+
+    def stat(rows: list[str]) -> list[str]:
+        # the last line is the summary, kept however many files changed
+        return text(rows[:-1], SOURCE_STAT_SHOWN)[:-1] + [rows[-1], "```", ""]
 
     # two dots: the diff of the two commits, as the diffstat, which a rollback's merge base would hide
     compare = f"https://github.com/{repository}/compare/{diff['from']}..{diff['to']}"
@@ -1383,9 +1411,14 @@ def source_changes_lines(diff: dict, repository: str) -> list[str]:
         lines += [(f"`{diff['base']}` is not an ancestor of the built commit (a rollback, or another branch): the "
                    f"upgrade also removes these {len(diff['dropped'])} commit(s), which the build lacks:"), ""]
         lines += text(diff["dropped"], SOURCE_COMMITS_SHOWN) + [""]
+    if merged := diff.get("merged"):
+        merge = f"`{diff['base']}` is a commit of PR #{merged['pr']}, merged as `{merged['commit'][:7]}`"
+        if merged["same_tree"]:
+            lines += [f"{merge} (same tree as the PR head).", ""]
+        else:
+            lines += [f"{merge} by subject, contents differ:", ""] + (stat(merged["stat"]) if merged["stat"] else [])
     if diff["stat"]:
-        # the last line is the summary, kept however many files changed
-        lines += text(diff["stat"][:-1], SOURCE_STAT_SHOWN)[:-1] + [diff["stat"][-1], "```", ""]
+        lines += stat(diff["stat"])
     return lines
 
 
