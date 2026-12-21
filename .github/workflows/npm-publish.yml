@@ -1,0 +1,413 @@
+name: npm publish (reusable)
+
+# Publishes the packages of a pnpm workspace to npm with trusted publishing (OIDC): no npm token is stored.
+# build (no secrets, no id-token) installs, builds, tests and packs; publish (gated environment, id-token)
+# only uploads those tarballs and runs none of the repository's code; release tags and drafts the GitHub
+# Release. See README "npm publish".
+
+on:
+  workflow_call:
+    inputs:
+      ref:
+        description: Commit to publish. Outside a dry run it must be reachable from release-branch.
+        required: true
+        type: string
+      packages:
+        description: "'all', or package names separated by commas or spaces (@scope/name)"
+        required: false
+        default: all
+        type: string
+      mode:
+        description: "'publish' (live at once) or 'stage' (npm stage publish; a maintainer approves each package with 2FA)"
+        required: false
+        default: stage
+        type: string
+      dry-run:
+        description: Build, test, pack and list what would be published; nothing reaches npm
+        required: false
+        default: true
+        type: boolean
+      dist-tag:
+        description: npm dist-tag of the published versions
+        required: false
+        default: latest
+        type: string
+      environment:
+        description: >-
+          GitHub environment of the publish job. Give it required reviewers and deployment branches limited
+          to release-branch, and name it in each package's npm trusted publisher.
+        required: false
+        default: npm-publish
+        type: string
+      release-branch:
+        description: Branch the published commit must be reachable from
+        required: false
+        default: main
+        type: string
+      release-package:
+        description: >-
+          Package whose version names the release (tag v<version>). Every published package not in
+          independent-packages must have this version. Empty: no lockstep check, no tag, no release.
+        required: false
+        default: ''
+        type: string
+      independent-packages:
+        description: Packages that version on their own, separated by commas or spaces
+        required: false
+        default: ''
+        type: string
+      build-command:
+        description: Run after pnpm install, from the repository root
+        required: false
+        default: pnpm build
+        type: string
+      test-command:
+        description: Run after the build; empty skips tests
+        required: false
+        default: pnpm test
+        type: string
+      node-version:
+        required: false
+        default: '24'
+        type: string
+      pnpm-version:
+        required: false
+        default: '11'
+        type: string
+      npm-version:
+        description: npm CLI of the publish job (trusted publishing needs >= 11.5.1, staging >= 11.15.0)
+        required: false
+        default: 11.18.0
+        type: string
+      pack-secret-env:
+        description: Name of the environment variable pack-secret is exposed as during build and pack
+        required: false
+        default: ''
+        type: string
+    secrets:
+      pack-secret:
+        description: >-
+          Optional value a prepack script embeds into the package (e.g. a telemetry token). The build job
+          has no environment, so pass a repository secret.
+        required: false
+
+permissions: {}
+
+jobs:
+  build:
+    name: Build and pack
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    outputs:
+      sha: ${{ steps.checkout.outputs.sha }}
+      count: ${{ steps.select.outputs.count }}
+      tag: ${{ steps.select.outputs.tag }}
+    steps:
+      - name: Check inputs
+        env:
+          PACKAGES: ${{ inputs.packages }}
+          INDEPENDENT: ${{ inputs.independent-packages }}
+          RELEASE_PACKAGE: ${{ inputs.release-package }}
+          MODE: ${{ inputs.mode }}
+          DIST_TAG: ${{ inputs.dist-tag }}
+          REF: ${{ inputs.ref }}
+          RELEASE_BRANCH: ${{ inputs.release-branch }}
+          NPM_VERSION: ${{ inputs.npm-version }}
+          PACK_SECRET_ENV: ${{ inputs.pack-secret-env }}
+        run: |
+          set -euo pipefail
+          name_re='^@[a-z0-9][a-z0-9._-]*/[a-z0-9][a-z0-9._-]*$|^[a-z0-9][a-z0-9._-]*$'
+          fail() { echo "::error::$1"; exit 1; }
+          if [[ "$PACKAGES" != all ]]; then
+            for p in ${PACKAGES//,/ }; do [[ "$p" =~ $name_re ]] || fail "packages: invalid name '$p'"; done
+            [[ -n "${PACKAGES//[ ,]/}" ]] || fail "packages: empty"
+          fi
+          for p in ${INDEPENDENT//,/ } $RELEASE_PACKAGE; do
+            [[ "$p" =~ $name_re ]] || fail "invalid package name '$p'"
+          done
+          [[ "$MODE" == publish || "$MODE" == stage ]] || fail "mode must be 'publish' or 'stage'"
+          [[ "$DIST_TAG" =~ ^[a-z][a-z0-9-]{0,31}$ ]] || fail "dist-tag: invalid '$DIST_TAG'"
+          [[ "$REF" =~ ^[A-Za-z0-9._/-]{1,200}$ && "$REF" != -* ]] || fail "ref: invalid '$REF'"
+          [[ "$RELEASE_BRANCH" =~ ^[A-Za-z0-9._/-]{1,100}$ && "$RELEASE_BRANCH" != -* ]] || fail "release-branch: invalid"
+          [[ "$NPM_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || fail "npm-version must be an exact x.y.z"
+          [[ -z "$PACK_SECRET_ENV" || "$PACK_SECRET_ENV" =~ ^[A-Z][A-Z0-9_]{0,63}$ ]] || fail "pack-secret-env: invalid"
+
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Resolve commit
+        id: checkout
+        env:
+          DRY_RUN: ${{ inputs.dry-run }}
+          RELEASE_BRANCH: ${{ inputs.release-branch }}
+        run: |
+          set -euo pipefail
+          sha=$(git rev-parse HEAD)
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          if git merge-base --is-ancestor "$sha" "refs/remotes/origin/$RELEASE_BRANCH"; then
+            echo "$sha is on $RELEASE_BRANCH"
+          elif [[ "$DRY_RUN" == true ]]; then
+            echo "::warning::$sha is not on $RELEASE_BRANCH; a real run would refuse it"
+          else
+            echo "::error::$sha is not reachable from $RELEASE_BRANCH; only reviewed commits are published"
+            exit 1
+          fi
+
+      - name: Install pnpm
+        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        with:
+          version: ${{ inputs.pnpm-version }}
+
+      - name: Install Node.js
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: ${{ inputs.node-version }}
+          cache: pnpm
+
+      - name: Install, build and test
+        env:
+          BUILD_COMMAND: ${{ inputs.build-command }}
+          TEST_COMMAND: ${{ inputs.test-command }}
+          PACK_SECRET_ENV: ${{ inputs.pack-secret-env }}
+          PACK_SECRET: ${{ secrets.pack-secret }}
+        run: |
+          set -euo pipefail
+          if [[ -n "$PACK_SECRET_ENV" ]]; then export "$PACK_SECRET_ENV=$PACK_SECRET"; fi
+          unset PACK_SECRET
+          pnpm install --frozen-lockfile
+          bash -euo pipefail -c "$BUILD_COMMAND"
+          if [[ -n "$TEST_COMMAND" ]]; then bash -euo pipefail -c "$TEST_COMMAND"; fi
+
+      - name: Select packages
+        id: select
+        env:
+          PACKAGES: ${{ inputs.packages }}
+          INDEPENDENT: ${{ inputs.independent-packages }}
+          RELEASE_PACKAGE: ${{ inputs.release-package }}
+          DIST_TAG: ${{ inputs.dist-tag }}
+          SHA: ${{ steps.checkout.outputs.sha }}
+        run: |
+          set -euo pipefail
+          fail() { echo "::error::$1"; exit 1; }
+          ws="$RUNNER_TEMP/workspace.jsonl"
+          : > "$ws"
+          # pnpm -r exec visits the packages in dependency order
+          OUT="$ws" pnpm -r --workspace-concurrency=1 exec node -e '
+            const fs = require("fs")
+            const p = JSON.parse(fs.readFileSync("package.json", "utf8"))
+            fs.appendFileSync(process.env.OUT, JSON.stringify({
+              name: p.name, version: p.version, private: p.private === true, dir: process.cwd(),
+            }) + "\n")'
+          public=$(jq -s '[.[] | select(.private | not)]' "$ws")
+          read -ra wanted_list <<< "${PACKAGES//,/ }"
+          read -ra independent_list <<< "${INDEPENDENT//,/ }"
+          to_json() { if (($#)); then printf '%s\n' "$@" | jq -R . | jq -s .; else echo '[]'; fi; }
+          independent=$(to_json "${independent_list[@]}")
+
+          if [[ "$PACKAGES" == all ]]; then
+            selected="$public"
+          else
+            wanted=$(to_json "${wanted_list[@]}")
+            unknown=$(jq -nr --argjson w "$wanted" --argjson p "$public" '$w - [$p[].name] | join(", ")')
+            [[ -z "$unknown" ]] || fail "packages not in the workspace or private: $unknown"
+            selected=$(jq -n --argjson w "$wanted" --argjson p "$public" '[$p[] | select(.name as $n | $w | index($n))]')
+          fi
+
+          version=''
+          if [[ -n "$RELEASE_PACKAGE" ]]; then
+            version=$(jq -r --arg r "$RELEASE_PACKAGE" '.[] | select(.name == $r) | .version' <<< "$public")
+            [[ -n "$version" ]] || fail "release-package $RELEASE_PACKAGE is not a public workspace package"
+            drift=$(jq -r --arg v "$version" --argjson i "$independent" \
+              '[.[] | select((.name as $n | $i | index($n) | not) and .version != $v) | "\(.name)@\(.version)"] | join(", ")' \
+              <<< "$public")
+            [[ -z "$drift" ]] || fail "not at the release version $version: $drift (or list them in independent-packages)"
+          fi
+
+          # what npm already has is skipped, so a re-run after a partial publish continues
+          manifest='[]'
+          lockstep_published=false
+          rows=''
+          while read -r pkg; do
+            name=$(jq -r .name <<< "$pkg"); ver=$(jq -r .version <<< "$pkg")
+            if [[ "$ver" == *-* && "$DIST_TAG" == latest ]]; then
+              fail "$name@$ver is a prerelease; use a dist-tag other than latest"
+            fi
+            if out=$(npm view "$name@$ver" version 2>&1); then
+              if [[ -n "$out" ]]; then rows+="| \`$name\` | $ver | already on npm, skipped |"$'\n'; continue; fi
+            elif [[ "$out" != *E404* ]]; then
+              fail "npm view $name@$ver failed: $out"
+            fi
+            manifest=$(jq --argjson p "$pkg" '. + [$p]' <<< "$manifest")
+            rows+="| \`$name\` | $ver | to publish |"$'\n'
+            if [[ -n "$RELEASE_PACKAGE" ]] && ! jq -e --arg n "$name" 'index($n)' <<< "$independent" > /dev/null; then
+              lockstep_published=true
+            fi
+          done < <(jq -c '.[]' <<< "$selected")
+
+          tag=''
+          if [[ "$lockstep_published" == true ]]; then
+            tag="v$version"
+            if remote=$(git rev-parse -q --verify "refs/tags/$tag^{commit}"); then
+              [[ "$remote" == "$SHA" ]] || fail "tag $tag exists on $remote, not on $SHA"
+            fi
+          fi
+
+          jq '[.[] | {name, version, dir}]' <<< "$manifest" > "$RUNNER_TEMP/selected.json"
+          count=$(jq length <<< "$manifest")
+          echo "count=$count" >> "$GITHUB_OUTPUT"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          {
+            echo "### npm publish: $count package(s) from \`${SHA:0:12}\`, dist-tag \`$DIST_TAG\`${tag:+, release $tag}"
+            echo
+            echo '| Package | Version | |'
+            echo '| --- | --- | --- |'
+            printf '%s' "$rows"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Pack
+        if: steps.select.outputs.count != '0'
+        env:
+          PACK_SECRET_ENV: ${{ inputs.pack-secret-env }}
+          PACK_SECRET: ${{ secrets.pack-secret }}
+        run: |
+          set -euo pipefail
+          if [[ -n "$PACK_SECRET_ENV" ]]; then export "$PACK_SECRET_ENV=$PACK_SECRET"; fi
+          unset PACK_SECRET
+          out="$RUNNER_TEMP/npm-packages"
+          mkdir -p "$out"
+          manifest='[]'
+          while read -r pkg; do
+            dir=$(jq -r .dir <<< "$pkg")
+            # pnpm pack rewrites workspace: ranges and applies publishConfig; it runs prepack, not prepublishOnly
+            file=$(cd "$dir" && pnpm pack --pack-destination "$out" --json | jq -r '.filename')
+            file=$(basename "$file")
+            manifest=$(jq --argjson p "$pkg" --arg f "$file" '. + [$p + {file: $f} | del(.dir)]' <<< "$manifest")
+          done < <(jq -c '.[]' "$RUNNER_TEMP/selected.json")
+          echo "$manifest" > "$out/manifest.json"
+          (cd "$out" && sha256sum -- *.tgz manifest.json > SHA256SUMS && cat SHA256SUMS)
+
+      - name: Upload packages
+        if: steps.select.outputs.count != '0'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: npm-packages
+          path: ${{ runner.temp }}/npm-packages/
+          if-no-files-found: error
+          retention-days: 14
+
+  publish:
+    name: Publish to npm
+    needs: build
+    if: ${{ !inputs.dry-run && needs.build.outputs.count != '0' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    environment: ${{ inputs.environment }}
+    permissions:
+      contents: read
+      id-token: write # the OIDC token npm exchanges for a short-lived publish token
+    steps:
+      - name: Refuse a run outside the release branch
+        env:
+          REF: ${{ github.ref }}
+          RELEASE_BRANCH: ${{ inputs.release-branch }}
+        run: |
+          set -euo pipefail
+          # the environment's branch rule is the real gate; this only fails early and clearly
+          [[ "$REF" == "refs/heads/$RELEASE_BRANCH" ]] || { echo "::error::run from $REF, not $RELEASE_BRANCH"; exit 1; }
+
+      - name: Install Node.js
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: ${{ inputs.node-version }}
+
+      - name: Install npm
+        env:
+          NPM_VERSION: ${{ inputs.npm-version }}
+        run: |
+          set -euo pipefail
+          npm install --global --ignore-scripts "npm@$NPM_VERSION"
+          npm --version
+
+      - name: Download packages
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: npm-packages
+          path: ${{ runner.temp }}/npm-packages
+
+      - name: Publish
+        working-directory: ${{ runner.temp }}/npm-packages
+        env:
+          MODE: ${{ inputs.mode }}
+          DIST_TAG: ${{ inputs.dist-tag }}
+        run: |
+          set -euo pipefail
+          sha256sum --check --strict SHA256SUMS
+          rows=''
+          while read -r pkg; do
+            name=$(jq -r .name <<< "$pkg"); ver=$(jq -r .version <<< "$pkg"); file=$(jq -r .file <<< "$pkg")
+            [[ "$file" =~ ^[A-Za-z0-9._-]+\.tgz$ ]] || { echo "::error::unexpected file name $file"; exit 1; }
+            # a re-run after a partial publish skips what landed
+            if out=$(npm view "$name@$ver" version 2>/dev/null) && [[ -n "$out" ]]; then
+              rows+="| \`$name\` | $ver | already on npm |"$'\n'; continue
+            fi
+            if [[ "$MODE" == publish ]]; then
+              npm publish "./$file" --tag "$DIST_TAG" --access public --ignore-scripts
+              rows+="| \`$name\` | $ver | published |"$'\n'
+            else
+              # npm stage publish packs a directory, so it gets the unpacked tarball: the same files
+              dir="stage-${file%.tgz}"
+              mkdir "$dir" && tar -xzf "$file" -C "$dir"
+              (cd "$dir/package" && npm stage publish --tag "$DIST_TAG" --access public --ignore-scripts)
+              rows+="| \`$name\` | $ver | staged, approve on npmjs.com or with \`npm stage approve\` |"$'\n'
+            fi
+          done < <(jq -c '.[]' manifest.json)
+          {
+            echo "### npm $MODE, dist-tag \`$DIST_TAG\`"
+            echo
+            echo '| Package | Version | |'
+            echo '| --- | --- | --- |'
+            printf '%s' "$rows"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  release:
+    name: GitHub Release
+    needs: [build, publish]
+    if: ${{ needs.build.outputs.tag != '' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - name: Download packages
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: npm-packages
+          path: ${{ runner.temp }}/npm-packages
+
+      - name: Create release
+        working-directory: ${{ runner.temp }}/npm-packages
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.build.outputs.tag }}
+          SHA: ${{ needs.build.outputs.sha }}
+          MODE: ${{ inputs.mode }}
+        run: |
+          set -euo pipefail
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+            echo "Release $TAG exists; uploading missing assets"
+            gh release upload "$TAG" ./*.tgz --repo "$GITHUB_REPOSITORY" --clobber
+            exit 0
+          fi
+          args=(--repo "$GITHUB_REPOSITORY" --target "$SHA" --title "$TAG" --generate-notes)
+          if [[ "$TAG" == *-* ]]; then args+=(--prerelease); fi
+          if [[ "$MODE" == stage ]]; then
+            # a draft creates no tag: publish it once the staged versions are approved on npm
+            args+=(--draft)
+          fi
+          gh release create "$TAG" ./*.tgz "${args[@]}"
