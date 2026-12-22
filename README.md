@@ -369,13 +369,13 @@ Not covered:
 
 A manually dispatched reusable workflow that publishes the packages of a pnpm workspace to npm with [trusted publishing](https://docs.npmjs.com/trusted-publishers): npm exchanges the job's GitHub OIDC token for a short-lived publish token, so no npm token is stored anywhere.
 
-1. **build** (no secrets, no `id-token`): checks out `ref`, which must be reachable from `release-branch` outside a dry run. It runs `pnpm install --frozen-lockfile`, `build-command` and `test-command`, then lists the workspace's public packages in dependency order. It keeps those named in `packages` (`all` by default) whose version npm does not have yet, and `pnpm pack`s each: `workspace:` ranges become versions and `publishConfig` applies. With `release-package` set, every published package outside `independent-packages` must carry that package's version, which names the tag `v<version>`. The summary lists what will be published and what npm already has. A **dry run** stops here.
-2. **publish** waits for approval of the `environment` (`npm-publish`). It installs a pinned npm, checks the tarballs' SHA-256 against the build, and publishes each with `--ignore-scripts`. It never checks out or installs the repository, so no dependency's install script runs while the job holds `id-token: write`. Versions npm already has are skipped, so re-running a partly failed publish continues it.
-   - `mode: stage` (the default) runs `npm stage publish`. Nothing is live until a maintainer approves each package with 2FA, on npmjs.com (*Staged Packages*) or with `npm stage approve <stage-id>`. `npm stage list` shows what is waiting.
-   - `mode: publish` runs `npm publish`, and the versions are live at once.
-3. **release** (only when a lockstep package was published): creates the GitHub Release `v<version>` at the built commit, with the tarballs attached and generated notes. In stage mode it is a **draft**, which creates no tag: publish the draft once npm has approved the versions.
+1. **build** (no secrets, no `id-token`): checks out `ref`, which must be reachable from `release-branch` outside a dry run. It runs `pnpm install --frozen-lockfile`, `build-command` and `test-command`, then lists the workspace's public packages in dependency order. It keeps those named in `packages` (`all` by default) whose version npm does not have yet, and `pnpm pack`s each: `workspace:` ranges become versions and `publishConfig` applies. It records each tarball's sha512, in the form npm stores as `dist.integrity`, as a job output, apart from the artifact the tarballs travel in. With `release-package` set, every published package outside `independent-packages` must carry that package's version, which names the tag `v<version>`. The summary lists what will be published and what npm already has. A **dry run** stops here.
+2. **publish** waits for approval of the `environment` (`npm-publish`): the reviewers are the gate. It installs a pinned npm and checks each tarball against the build's sha512. It runs `npm publish ./<file>.tgz --ignore-scripts`, which uploads the file as it is: npm reads a tarball argument without repacking it and runs no lifecycle script. Then it waits until the registry serves the version and checks that its `dist.integrity` is the build's sha512. The job never checks out or installs the repository, so no dependency's install script runs while it holds `id-token: write`. A version npm already has is skipped when its `dist.integrity` matches and fails the run when it does not, so re-running a partly failed publish continues it.
+3. **release** (only when a lockstep package was published): checks the tarballs against the build's sha512 again, then creates the GitHub Release `v<version>` at the built commit, with the tarballs attached and generated notes.
 
-Provenance is generated automatically for public repositories only. npm skips it for a private repository, but trusted publishing itself works there.
+The run summary lists each tarball's sha512. Anyone can compare a published version with it: `npm view <name>@<version> dist.integrity`, or `npm pack <name>@<version>` and hash the file.
+
+Provenance is generated automatically for public repositories only: a signed statement, in the public Sigstore log, that this sha512 was built from this commit by this workflow run. `npm audit signatures` checks it. npm skips it for a private repository, but trusted publishing itself works there. GitHub artifact attestations would cover a private repository only on GitHub Enterprise Cloud.
 
 ### Setup per repository
 
@@ -385,7 +385,9 @@ Provenance is generated automatically for public repositories only. npm skips it
    - deployment branches limited to the default branch.
 
    The environment holds no secrets. Its branch rule is what keeps a workflow edited on another branch from publishing: the trusted publisher names the environment, and npm refuses an OIDC token from a job without it.
-3. On npmjs.com, for each package: *Settings → Trusted publishing → GitHub Actions*, with organization `marinade-finance`, the repository, workflow file **`publish.yml`** (the caller: npm checks the calling workflow's file name, not this reusable one) and environment `npm-publish`. Under *Allowed actions*, leave `npm stage publish` and disable `npm publish` to force staging. `npm trust` can script this. npm does not validate the entry when it is saved, so the first run is the test.
+3. On npmjs.com, for each package: *Settings → Trusted publishing → GitHub Actions*, with organization `marinade-finance`, the repository, workflow file **`publish.yml`** and environment `npm-publish`. Under *Allowed actions*, enable `npm publish`: entries created since 3 September 2026 allow only `npm stage publish` unless told otherwise. `npm trust` can script this. npm does not validate the entry when it is saved, so the first run is the test.
+
+   Why `publish.yml` and not `npm-publish.yml`: GitHub's OIDC token for the publish job carries two workflow claims. `workflow_ref` names the workflow that was started, the caller (`marinade-finance/typescript-common/.github/workflows/publish.yml@refs/heads/main`). `job_workflow_ref` names the file the job is defined in, this reusable workflow (`marinade-finance/.github/.github/workflows/npm-publish.yml@<sha>`). npm matches the entry against `repository`, the file name in `workflow_ref` and `environment`, and does not read `job_workflow_ref`. So npm trusts whatever `publish.yml` on the environment's branch runs; that the caller pins this workflow by commit SHA is what fixes the code.
 4. After the first run works: *Settings → Publishing access → Require two-factor authentication and disallow tokens* on each package, and revoke the npm tokens that used to publish them. A maintainer can still publish by hand with 2FA.
 5. Add the caller, `.github/workflows/publish.yml`:
 
@@ -398,11 +400,6 @@ on:
       packages:
         description: "'all', or package names separated by commas or spaces"
         default: all
-      mode:
-        description: stage (approve on npm with 2FA) or publish (live at once)
-        type: choice
-        options: [stage, publish]
-        default: stage
       dry-run:
         description: Build, test and pack only
         type: boolean
@@ -427,14 +424,22 @@ jobs:
     with:
       ref: ${{ github.sha }}
       packages: ${{ inputs.packages }}
-      mode: ${{ inputs.mode }}
       dry-run: ${{ inputs.dry-run }}
       dist-tag: ${{ inputs.dist-tag }}
       release-package: '@marinade.finance/ts-common'
       independent-packages: '@marinade.finance/eslint-config @marinade.finance/jest-shell-matcher'
 ```
 
-No `secrets: inherit`: the workflow needs none. A package whose `prepack` embeds a value (validator-bonds' CLI telemetry token) gets it through `pack-secret` and `pack-secret-env`. The build job has no environment, so that is a repository secret: it ends up inside the published package anyway.
+No `secrets: inherit`: the workflow needs none. A package whose `prepack` script embeds a value gets it through `pack-secret` and `pack-secret-env`. The value must be set when `pack-secret-env` is: the run fails rather than publish a package without it. The build job has no environment, so the value is a repository secret (*Settings → Secrets and variables → Actions*), passed by name:
+
+```yaml
+    secrets:
+      pack-secret: ${{ secrets.MIXPANEL_TOKEN }}
+    with:
+      pack-secret-env: MIXPANEL_TOKEN
+```
+
+Such a value ends up inside the published package, readable by anyone who installs it, so a repository secret is enough; it only keeps it out of logs. The hook must be `prepack`: `pnpm pack` does not run `prepublishOnly`.
 
 ### Inputs
 
@@ -442,7 +447,6 @@ No `secrets: inherit`: the workflow needs none. A package whose `prepack` embeds
 | --- | --- | --- |
 | `ref` | required | Commit to publish; the caller passes `github.sha` |
 | `packages` | `all` | `all`, or names separated by commas or spaces |
-| `mode` | `stage` | `stage` or `publish` |
 | `dry-run` | `true` | Stop after build |
 | `dist-tag` | `latest` | A prerelease version (`x.y.z-rc.1`) refuses `latest` |
 | `environment` | `npm-publish` | Environment of the publish job |
@@ -450,14 +454,14 @@ No `secrets: inherit`: the workflow needs none. A package whose `prepack` embeds
 | `release-package` | empty | Names the release version and tag; empty skips the lockstep check and the release |
 | `independent-packages` | empty | Excluded from the lockstep check |
 | `build-command` / `test-command` | `pnpm build` / `pnpm test` | Empty `test-command` skips tests |
-| `node-version` / `pnpm-version` / `npm-version` | `24` / `11` / `11.18.0` | npm ≥ 11.15.0 for staging |
+| `node-version` / `pnpm-version` / `npm-version` | `24` / `11` / `11.18.0` | npm ≥ 11.5.1 for trusted publishing |
 | `pack-secret-env` + secret `pack-secret` | empty | Environment variable set during build and pack |
 
 ### Not covered
 
 - Only GitHub-hosted runners: npm accepts OIDC tokens from GitHub Actions, GitLab and CircleCI, not from self-hosted runners or Buildkite.
-- `npm stage publish` packs a directory, so the publish job unpacks the built tarball and stages that directory with `--ignore-scripts`. The file set is the same; the tarball's bytes are npm's.
-- A package published for the first time cannot have a trusted publisher yet: publish it once by hand (or stage it, which creates a placeholder), then configure it.
+- No [staged publishing](https://docs.npmjs.com/staged-publishing) (`npm stage publish`, a 2FA approval per package on npm): it packs a directory, not a tarball, so the bytes npm gets would not be the ones the build hashed, and a lockstep release would need one approval per package.
+- A package published for the first time cannot have a trusted publisher yet: publish it once by hand, then configure it.
 
 ## Other workflows
 

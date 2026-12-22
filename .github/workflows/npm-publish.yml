@@ -1,9 +1,9 @@
 name: npm publish (reusable)
 
 # Publishes the packages of a pnpm workspace to npm with trusted publishing (OIDC): no npm token is stored.
-# build (no secrets, no id-token) installs, builds, tests and packs; publish (gated environment, id-token)
-# only uploads those tarballs and runs none of the repository's code; release tags and drafts the GitHub
-# Release. See README "npm publish".
+# build (no secrets, no id-token) installs, builds, tests and packs, and records each tarball's sha512;
+# publish (gated environment, id-token) uploads exactly those bytes, runs none of the repository's code and
+# checks that npm serves the same sha512; release tags and creates the GitHub Release. See README "npm publish".
 
 on:
   workflow_call:
@@ -16,11 +16,6 @@ on:
         description: "'all', or package names separated by commas or spaces (@scope/name)"
         required: false
         default: all
-        type: string
-      mode:
-        description: "'publish' (live at once) or 'stage' (npm stage publish; a maintainer approves each package with 2FA)"
-        required: false
-        default: stage
         type: string
       dry-run:
         description: Build, test, pack and list what would be published; nothing reaches npm
@@ -75,7 +70,7 @@ on:
         default: '11'
         type: string
       npm-version:
-        description: npm CLI of the publish job (trusted publishing needs >= 11.5.1, staging >= 11.15.0)
+        description: npm CLI of the publish job (trusted publishing needs >= 11.5.1)
         required: false
         default: 11.18.0
         type: string
@@ -104,13 +99,13 @@ jobs:
       sha: ${{ steps.checkout.outputs.sha }}
       count: ${{ steps.select.outputs.count }}
       tag: ${{ steps.select.outputs.tag }}
+      manifest: ${{ steps.pack.outputs.manifest }}
     steps:
       - name: Check inputs
         env:
           PACKAGES: ${{ inputs.packages }}
           INDEPENDENT: ${{ inputs.independent-packages }}
           RELEASE_PACKAGE: ${{ inputs.release-package }}
-          MODE: ${{ inputs.mode }}
           DIST_TAG: ${{ inputs.dist-tag }}
           REF: ${{ inputs.ref }}
           RELEASE_BRANCH: ${{ inputs.release-branch }}
@@ -127,7 +122,6 @@ jobs:
           for p in ${INDEPENDENT//,/ } $RELEASE_PACKAGE; do
             [[ "$p" =~ $name_re ]] || fail "invalid package name '$p'"
           done
-          [[ "$MODE" == publish || "$MODE" == stage ]] || fail "mode must be 'publish' or 'stage'"
           [[ "$DIST_TAG" =~ ^[a-z][a-z0-9-]{0,31}$ ]] || fail "dist-tag: invalid '$DIST_TAG'"
           [[ "$REF" =~ ^[A-Za-z0-9._/-]{1,200}$ && "$REF" != -* ]] || fail "ref: invalid '$REF'"
           [[ "$RELEASE_BRANCH" =~ ^[A-Za-z0-9._/-]{1,100}$ && "$RELEASE_BRANCH" != -* ]] || fail "release-branch: invalid"
@@ -271,13 +265,18 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Pack
+        id: pack
         if: steps.select.outputs.count != '0'
         env:
           PACK_SECRET_ENV: ${{ inputs.pack-secret-env }}
           PACK_SECRET: ${{ secrets.pack-secret }}
         run: |
           set -euo pipefail
-          if [[ -n "$PACK_SECRET_ENV" ]]; then export "$PACK_SECRET_ENV=$PACK_SECRET"; fi
+          if [[ -n "$PACK_SECRET_ENV" ]]; then
+            # an unset secret would publish a package without the value its prepack embeds
+            [[ -n "$PACK_SECRET" ]] || { echo "::error::pack-secret-env is $PACK_SECRET_ENV but pack-secret is empty"; exit 1; }
+            export "$PACK_SECRET_ENV=$PACK_SECRET"
+          fi
           unset PACK_SECRET
           out="$RUNNER_TEMP/npm-packages"
           mkdir -p "$out"
@@ -287,10 +286,19 @@ jobs:
             # pnpm pack rewrites workspace: ranges and applies publishConfig; it runs prepack, not prepublishOnly
             file=$(cd "$dir" && pnpm pack --pack-destination "$out" --json | jq -r '.filename')
             file=$(basename "$file")
-            manifest=$(jq --argjson p "$pkg" --arg f "$file" '. + [$p + {file: $f} | del(.dir)]' <<< "$manifest")
+            # the Subresource Integrity form npm records as dist.integrity
+            integrity="sha512-$(openssl dgst -sha512 -binary "$out/$file" | base64 -w0)"
+            manifest=$(jq --argjson p "$pkg" --arg f "$file" --arg i "$integrity" \
+              '. + [$p + {file: $f, integrity: $i} | del(.dir)]' <<< "$manifest")
           done < <(jq -c '.[]' "$RUNNER_TEMP/selected.json")
-          echo "$manifest" > "$out/manifest.json"
-          (cd "$out" && sha256sum -- *.tgz manifest.json > SHA256SUMS && cat SHA256SUMS)
+          # the digests travel as a job output, not inside the artifact they vouch for
+          echo "manifest=$(jq -c . <<< "$manifest")" >> "$GITHUB_OUTPUT"
+          {
+            echo
+            echo '| Tarball | dist.integrity |'
+            echo '| --- | --- |'
+            jq -r '.[] | "| `\(.file)` | `\(.integrity)` |"' <<< "$manifest"
+          } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload packages
         if: steps.select.outputs.count != '0'
@@ -343,32 +351,35 @@ jobs:
       - name: Publish
         working-directory: ${{ runner.temp }}/npm-packages
         env:
-          MODE: ${{ inputs.mode }}
           DIST_TAG: ${{ inputs.dist-tag }}
+          MANIFEST: ${{ needs.build.outputs.manifest }}
         run: |
           set -euo pipefail
-          sha256sum --check --strict SHA256SUMS
+          fail() { echo "::error::$1"; exit 1; }
+          sri() { echo "sha512-$(openssl dgst -sha512 -binary "$1" | base64 -w0)"; }
+          registry_integrity() { npm view "$1" dist.integrity 2>/dev/null || true; }
           rows=''
           while read -r pkg; do
-            name=$(jq -r .name <<< "$pkg"); ver=$(jq -r .version <<< "$pkg"); file=$(jq -r .file <<< "$pkg")
-            [[ "$file" =~ ^[A-Za-z0-9._-]+\.tgz$ ]] || { echo "::error::unexpected file name $file"; exit 1; }
-            # a re-run after a partial publish skips what landed
-            if out=$(npm view "$name@$ver" version 2>/dev/null) && [[ -n "$out" ]]; then
-              rows+="| \`$name\` | $ver | already on npm |"$'\n'; continue
+            name=$(jq -r .name <<< "$pkg"); ver=$(jq -r .version <<< "$pkg")
+            file=$(jq -r .file <<< "$pkg"); want=$(jq -r .integrity <<< "$pkg")
+            [[ "$file" =~ ^[A-Za-z0-9._-]+\.tgz$ ]] || fail "unexpected file name $file"
+            [[ "$(sri "$file")" == "$want" ]] || fail "$file differs from the tarball the build packed"
+            # a re-run after a partial publish skips what landed, if it is these bytes
+            have=$(registry_integrity "$name@$ver")
+            if [[ -n "$have" ]]; then
+              [[ "$have" == "$want" ]] || fail "$name@$ver is on npm with $have, not the built $want"
+              rows+="| \`$name\` | $ver | already on npm, same sha512 |"$'\n'; continue
             fi
-            if [[ "$MODE" == publish ]]; then
-              npm publish "./$file" --tag "$DIST_TAG" --access public --ignore-scripts
-              rows+="| \`$name\` | $ver | published |"$'\n'
-            else
-              # npm stage publish packs a directory, so it gets the unpacked tarball: the same files
-              dir="stage-${file%.tgz}"
-              mkdir "$dir" && tar -xzf "$file" -C "$dir"
-              (cd "$dir/package" && npm stage publish --tag "$DIST_TAG" --access public --ignore-scripts)
-              rows+="| \`$name\` | $ver | staged, approve on npmjs.com or with \`npm stage approve\` |"$'\n'
-            fi
-          done < <(jq -c '.[]' manifest.json)
+            # a tarball argument is uploaded as it is: no repack, no lifecycle scripts
+            npm publish "./$file" --tag "$DIST_TAG" --access public --ignore-scripts
+            for _ in $(seq 1 20); do
+              have=$(registry_integrity "$name@$ver"); [[ -z "$have" ]] || break; sleep 3
+            done
+            [[ "$have" == "$want" ]] || fail "npm serves $name@$ver with '${have:-nothing}', not the built $want"
+            rows+="| \`$name\` | $ver | published, npm serves the built sha512 |"$'\n'
+          done < <(jq -c '.[]' <<< "$MANIFEST")
           {
-            echo "### npm $MODE, dist-tag \`$DIST_TAG\`"
+            echo "### npm publish, dist-tag \`$DIST_TAG\`"
             echo
             echo '| Package | Version | |'
             echo '| --- | --- | --- |'
@@ -396,9 +407,15 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ needs.build.outputs.tag }}
           SHA: ${{ needs.build.outputs.sha }}
-          MODE: ${{ inputs.mode }}
+          MANIFEST: ${{ needs.build.outputs.manifest }}
         run: |
           set -euo pipefail
+          while read -r pkg; do
+            file=$(jq -r .file <<< "$pkg"); want=$(jq -r .integrity <<< "$pkg")
+            [[ "$file" =~ ^[A-Za-z0-9._-]+\.tgz$ ]] || { echo "::error::unexpected file name $file"; exit 1; }
+            [[ "sha512-$(openssl dgst -sha512 -binary "$file" | base64 -w0)" == "$want" ]] \
+              || { echo "::error::$file differs from the tarball the build packed"; exit 1; }
+          done < <(jq -c '.[]' <<< "$MANIFEST")
           if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
             echo "Release $TAG exists; uploading missing assets"
             gh release upload "$TAG" ./*.tgz --repo "$GITHUB_REPOSITORY" --clobber
@@ -406,8 +423,4 @@ jobs:
           fi
           args=(--repo "$GITHUB_REPOSITORY" --target "$SHA" --title "$TAG" --generate-notes)
           if [[ "$TAG" == *-* ]]; then args+=(--prerelease); fi
-          if [[ "$MODE" == stage ]]; then
-            # a draft creates no tag: publish it once the staged versions are approved on npm
-            args+=(--draft)
-          fi
           gh release create "$TAG" ./*.tgz "${args[@]}"
