@@ -367,6 +367,76 @@ Not covered:
 - An Anchor IDL account that does not exist yet (`idl-account = anchor` updates one only).
 - The tool reaches its own script through `uses: $/actions/program-buffer` (runner 2.336.0+). actionlint 1.7.12 does not know this syntax yet.
 
+## npm releases (`npm-release.yml`)
+
+Publishes a repository's npm packages from GitHub through [trusted publishing](https://docs.npmjs.com/trusted-publishers), with no npm token. A release is: merge a version bump, approve the run.
+
+What protects a release:
+
+- `main` is reviewed code (org ruleset, the last pusher cannot approve, no bypass);
+- the `npm` environment accepts only the default branch and waits for a required reviewer;
+- npm accepts a publish only from this repository's `release.yml` running in that environment.
+
+The approval is a GitHub click, not a hardware signature; a later stage adds a YubiKey-signed tag verified in the publish job. npm does no second check of its own, so trust rests on GitHub and the org admins.
+
+### Caller: `.github/workflows/release.yml`
+
+The file name matters: npm's trusted publisher is bound to it. Pin the workflow by commit SHA.
+
+```yaml
+name: Release
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  release:
+    uses: marinade-finance/.github/.github/workflows/npm-release.yml@<sha>
+    permissions:
+      contents: write
+      id-token: write
+    with:
+      pnpm-version: "10" # only without `packageManager` in package.json
+```
+
+| Input | Default | Purpose |
+| --- | --- | --- |
+| `node-version` | `24` | Node.js of the build |
+| `pnpm-version` | from `packageManager` | pnpm of the build |
+| `build-command` | `build` script of every workspace package (of the root without a workspace) | Run after `pnpm install --frozen-lockfile`, before `pnpm pack`. It gets no secrets |
+| `release-assets` | — | Glob of files inside the tarballs to attach to the GitHub release, e.g. `dist/*.min.js` |
+
+### Setup, once per repository
+
+A repository admin with npm >= 11.15, `npm login` and `gh auth login` runs, right before the first release:
+
+```sh
+scripts/npm-release-setup.sh --dry-run marinade-finance/<repo> marinade-finance/<team> <package>...
+scripts/npm-release-setup.sh marinade-finance/<repo> marinade-finance/<team> <package>...
+```
+
+It creates the `npm` environment (reviewers: the team or user given, who needs access to the repository; default branch only), adds the trusted publisher to each package, disallows publish tokens and lists the package owners. Then do the manual step it prints: untick *Allow administrators to bypass configured protection rules*. npm expires a trusted publisher that has not published within 2 days.
+
+Each package needs `repository.url` set to `git+https://github.com/marinade-finance/<repo>.git`, no `prepublishOnly` script (use `prepack`), and at least one version already on npm. Mark packages that are not published `private`.
+
+### Releasing
+
+1. Merge a version bump. Every public workspace package whose version is not on npm gets released; with none, the run ends after `plan`.
+2. Open the run. The `check` job's summary lists the commit and, per package, the old and new version, dist-tag, tarball size, sha256 and a diff link.
+3. Approve the `npm` environment. One approval publishes all listed packages, dependencies first, then creates a GitHub release `v<version>` per version. After a partial failure, re-run the failed jobs: versions already on npm are skipped.
+
+Prereleases get the dist-tag `next`; a stable version lower than the current `latest` fails in `plan`, so backports are not released this way. A run waiting for approval holds back later ones, of which only the newest stays queued and plans again once the waiting run is approved or rejected, so reject a run you will not release.
+
+A dispatch from another branch is a dry run that stops after `check`.
+
+### Limits
+
+- Anyone listed by `npm owner ls` can still publish by hand with npm 2FA.
+- npm generates provenance only for public packages of public repositories.
+- A `.github` or action change reaches a repository only when it bumps the pinned SHA.
+
 ## Other workflows
 
 - [`trivy-scan.yml`](./.github/workflows/trivy-scan.yml) — filesystem vulnerability scan run on this repo.

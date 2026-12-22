@@ -1,0 +1,28 @@
+name: npm-release tests
+
+on:
+  pull_request:
+    paths:
+      - actions/npm-release/**
+      - scripts/npm-release-setup.sh
+      - .github/workflows/npm-release*.yml
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: "24"
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        with:
+          version: "10"
+      - run: node --test actions/npm-release/npm-release.test.mjs
+      - run: shellcheck scripts/npm-release-setup.sh

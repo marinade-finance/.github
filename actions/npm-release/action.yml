@@ -1,0 +1,18 @@
+name: npm-release tools
+description: >-
+  Puts npm-release.mjs, the logic of the npm-release workflow, on the runner.
+  Called with `uses: $/actions/npm-release`, so the script is the one of the workflow's own commit.
+outputs:
+  script:
+    description: Path of npm-release.mjs
+    value: ${{ steps.path.outputs.script }}
+runs:
+  using: composite
+  steps:
+    - id: path
+      shell: bash
+      run: |
+        set -euo pipefail
+        script="$GITHUB_ACTION_PATH/npm-release.mjs"
+        test -f "$script"
+        echo "script=$script" >> "$GITHUB_OUTPUT"
