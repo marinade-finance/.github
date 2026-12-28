@@ -1,0 +1,44 @@
+name: probe inject
+on:
+  push:
+    branches: [claude/lucid-galileo-eeawmn]
+    paths: [.github/workflows/probe-inject.yml]
+permissions: {}
+jobs:
+  print:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    outputs:
+      unwritten: ${{ steps.unwritten.outputs.packages }}
+      written: ${{ steps.written.outputs.packages }}
+      stopped: ${{ steps.stopped.outputs.packages }}
+      masked: ${{ steps.masked.outputs.packages }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - id: unwritten
+        uses: ./actions/probe
+        with: { mode: unwritten }
+      - id: written
+        uses: ./actions/probe
+        with: { mode: written }
+      - id: stopped
+        uses: ./actions/probe
+        with: { mode: stopped }
+      - id: masked
+        uses: ./actions/probe
+        with: { mode: masked }
+  read:
+    needs: print
+    if: always()
+    runs-on: ubuntu-24.04
+    steps:
+      - env:
+          UNWRITTEN: ${{ needs.print.outputs.unwritten }}
+          WRITTEN: ${{ needs.print.outputs.written }}
+          STOPPED: ${{ needs.print.outputs.stopped }}
+          MASKED: ${{ needs.print.outputs.masked }}
+        run: |
+          echo "RESULT unwritten=[$UNWRITTEN] written=[$WRITTEN] stopped=[$STOPPED] masked=[$MASKED]"

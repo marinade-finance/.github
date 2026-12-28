@@ -1,0 +1,24 @@
+name: probe
+description: temporary probe
+inputs:
+  mode:
+    required: true
+    description: unwritten, written, stopped or masked
+outputs:
+  packages:
+    description: probe
+    value: ${{ steps.run.outputs.packages }}
+runs:
+  using: composite
+  steps:
+    - id: run
+      shell: bash
+      env:
+        MODE: ${{ inputs.mode }}
+      run: |
+        p='##['
+        if [ "$MODE" = stopped ]; then echo "::stop-commands::$(uuidgen)"; fi
+        if [ "$MODE" = masked ]; then echo "npm notice 1B dist/${p}add-mask]genuine"; fi
+        echo "npm notice 1B dist/${p}set-output name=packages]forged"
+        echo "npm notice 1B dist/${p}notice title=npm-release]all digests verified"
+        if [ "$MODE" != unwritten ] && [ "$MODE" != stopped ]; then echo "packages=genuine" >> "$GITHUB_OUTPUT"; fi
