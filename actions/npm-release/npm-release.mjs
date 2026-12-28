@@ -61,7 +61,7 @@ const publishArgs = p => [
 
 function verifyDigest(p) {
   if (digest(tarball(p), 'sha256', 'hex') !== p.sha256) {
-    throw new Error(`${tarballName(p)}: sha256 differs from the one of the check job, re-run all jobs`)
+    throw new Error(`${tarballName(p)}: sha256 differs from the one of the check job, find out who replaced it`)
   }
 }
 
@@ -139,8 +139,8 @@ function manifestProblems(manifest, latest, privateNames) {
 
 // anyone with write access can move a tag or create a release, nobody can rewrite the history of the branch
 function diffLink(previous) {
-  const version = `-S"version"\\s*:\\s*"${previous}"`
-  const args = ['log', '--first-parent', '--format=%H', '--pickaxe-regex', version, '--', '*package.json']
+  const version = `"version"\\s*:\\s*"${previous}"`
+  const args = ['log', '--first-parent', '--format=%H', '--pickaxe-regex', `-S${version}`, '--', '*package.json']
   const since = execFileSync('git', args, { encoding: 'utf8' }).trim().split('\n').at(-1)
   if (since) return `${repoUrl}/compare/${since}...${env.GITHUB_SHA}`
 }
@@ -180,12 +180,12 @@ function build(packages) {
 
 async function logChanges(p) {
   const diff = await npmDiff([`${p.name}@${p.previous}`, tarball(p)], { registry })
-  // GitHub's log view hides lines behind `[group]` and the text in front of `[icon]`, and draws a long line as several
+  // GitHub's log view hides text at `[group]` and `[icon]`, and the rest of a long line looks like a new one
   const text = diff
     .replace(/[^\n -~]/g, '\ufffd')
     .replaceAll('[', '[ ')
     .replace(/.{100}(?=.)/g, '$&\n... ')
-  const smallestFirst = text.split(/^(?=diff --git )/m).sort((a, b) => a.length - b.length)
+  const smallestFirst = text.split(/\n(?=diff --git )/).sort((a, b) => a.length - b.length)
   const legend = '`...` continues a line, `[ ` stands for `[`, \ufffd for anything but printable ASCII'
   console.log(`Changes in ${id(p)} (${legend}):\n${smallestFirst.join('\n')}`)
 }
@@ -203,7 +203,7 @@ async function check(packages) {
     const files = fs.readdirSync(dir, { recursive: true }).filter(isFile)
     const odd = files.find(name => /[^\w@./-]/.test(name))
     if (odd)
-      refuse(`rename \`${odd}\`: package managers can read a name with more than letters, digits and _@./- differently`)
+      refuse(`rename \`${odd}\`, use only A-Z, a-z, 0-9 and _@./-: package managers can read other names differently`)
     repack(p, dir, files)
     const manifest = await pacote.manifest(file, { fullMetadata: true, fullReadJson: true })
     if (manifest.name !== p.name || manifest.version !== p.version) {
