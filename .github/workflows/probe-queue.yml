@@ -11,4 +11,4 @@ jobs:
   first:
     runs-on: ubuntu-24.04
     steps:
-      - run: sleep 150
+      - run: echo third
