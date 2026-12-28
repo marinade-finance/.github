@@ -108,6 +108,13 @@ jobs:
           command: check
         env:
           PACKAGES: ${{ needs.plan.outputs.packages }}
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: npm-release-packages
+          path: ${{ runner.temp }}/packages/*.tgz
+          if-no-files-found: error
+          overwrite: true # check packs the tarballs anew
+          retention-days: 30
 
   publish:
     needs: check

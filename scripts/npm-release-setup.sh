@@ -17,8 +17,10 @@ $dry || [[ $(npm trust github --help) == *--allow-publish* ]] || die "Need npm >
 # npm compares the repository name case-sensitively
 info=$(gh api "repos/$repo" --jq '"\(.full_name) \(.default_branch)"') || die "Check $repo and gh auth login."
 repo=${info% *} branch=${info#* }
-[[ $(gh api "repos/$repo/rules/branches/$branch" --jq 'any(.[]; .parameters.require_last_push_approval)') == true ]] ||
-  die "Branch $branch of $repo needs no approval of the last push: add it to the review ruleset and run again."
+team_review='any(.[].parameters; .require_last_push_approval and any(.required_reviewers[]?; .minimum_approvals > 0))'
+[[ $(gh api "repos/$repo/rules/branches/$branch" --jq "$team_review") == true ]] ||
+  die "Cannot see that $branch of $repo needs a team's approval of the last push:" \
+    "add it to the review ruleset and run again."
 team=orgs/${repo%/*}/teams/$reviewer
 id=$(gh api "$team" --jq .id) || die "Cannot find $team: check the team's name and that your gh login can see it."
 

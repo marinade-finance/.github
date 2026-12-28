@@ -140,19 +140,18 @@ function repo(files) {
   }
   return dir
 }
-function git(cwd, args, date) {
-  const env = { PATH: process.env.PATH, HOME: tmp, GIT_COMMITTER_DATE: date }
+function git(cwd, ...args) {
+  const env = { PATH: process.env.PATH, HOME: tmp }
   const identity = ['-c', 'user.name=test', '-c', 'user.email=test@example.com']
   return execFileSync('git', [...identity, ...args], { cwd, env, encoding: 'utf8' }).trim()
 }
-function commit(cwd, date) {
-  git(cwd, ['add', '--all'])
-  git(cwd, ['commit', '--quiet', '--message', 'commit'], date)
-  return git(cwd, ['rev-parse', 'HEAD'])
+function commit(cwd) {
+  git(cwd, 'add', '--all')
+  git(cwd, 'commit', '--quiet', '--message', 'commit')
 }
 function history(files) {
   const dir = repo(files)
-  git(dir, ['init', '--quiet', '-b', 'main'])
+  git(dir, 'init', '--quiet', '-b', 'main')
   commit(dir)
   return dir
 }
@@ -183,19 +182,20 @@ describe('plan', () => {
 
   test('links the diff from the commit of main that set the version on npm, not from a merged branch', async () => {
     onRegistry('@org/linked', '1.0.0')
-    const json = version => JSON.stringify(manifest('@org/linked', { version }), null, 2)
-    const cwd = history({ 'package.json': json('0.9.0') })
-    const write = (file, version) => fs.writeFileSync(path.join(cwd, file), json(version))
-    git(cwd, ['switch', '--quiet', '--create', 'side'])
-    fs.mkdirSync(path.join(cwd, 'example'))
-    write('example/package.json', '1.0.0')
-    commit(cwd, '2020-01-01T00:00:00Z')
-    git(cwd, ['switch', '--quiet', 'main'])
-    write('package.json', '1.0.0')
-    const released = commit(cwd, '2020-02-01T00:00:00Z')
-    write('package.json', '1.1.0')
-    commit(cwd, '2020-03-01T00:00:00Z')
-    git(cwd, ['merge', '--quiet', '--no-ff', '--message', 'merge', 'side'])
+    const file = 'p/linked/package.json'
+    const json = (version, space) => JSON.stringify(manifest('@org/linked', { version }), null, space)
+    const cwd = history({ 'pnpm-workspace.yaml': workspace, 'package-lock.json': json('1.0.0', 2), [file]: json('0.9.0', 2) })
+    const bump = (version, space) => {
+      fs.writeFileSync(path.join(cwd, file), json(version, space))
+      commit(cwd)
+    }
+    git(cwd, 'switch', '--quiet', '--create', 'side')
+    bump('1.0.0')
+    git(cwd, 'switch', '--quiet', 'main')
+    git(cwd, 'merge', '--quiet', '--no-ff', '--message', 'merge', 'side')
+    const released = git(cwd, 'rev-parse', 'HEAD')
+    bump('1.0.0', 2)
+    bump('1.1.0', 2)
     const { packages } = await passes('plan', { cwd })
     assert.equal(packages[0].compare, `https://github.com/org/repo/compare/${released}...abc123`)
   })
@@ -340,15 +340,16 @@ describe('check', () => {
       { ...next, sha256: undefined },
     ]
     const result = await passes('check', { ...set, packages })
+    const sha256 = p => hash(fs.readFileSync(path.join(set.runner, 'packages', `org-ok-${p.version}.tgz`)))
     assert.deepEqual(
       result.packages.map(p => p.sha256),
-      [stable.sha256, next.sha256],
+      [stable, next].map(sha256),
     )
     assert.match(result.summary, /### To publish from commit `abc123`/)
     assert.match(
       result.summary,
       new RegExp(
-        `1\\.0\\.0 → \\*\\*1\\.1\\.0\\*\\* \\| \`latest\` \\| 3 → 4 files, [\\d.]+ kB \\| \`${stable.sha256}\` \\| \\[diff\\]\\(https://x/diff\\)`,
+        `1\\.0\\.0 → \\*\\*1\\.1\\.0\\*\\* \\| \`latest\` \\| 3 → 4 files, [\\d.]+ kB \\| \`${sha256(stable)}\` \\| \\[diff\\]\\(https://x/diff\\)`,
       ),
     )
     assert.match(result.summary, /1\.2\.0-rc\.0\*\* \| `next`/)
@@ -385,44 +386,55 @@ describe('check', () => {
 
   test('refuses a version that npm publish would refuse', async () => {
     onRegistry('back', '2.0.0')
-    const { stderr } = await fails('check', /Command failed: npm publish/, staged(['back', '1.9.0']))
-    assert.match(stderr, /previously published version 2\.0\.0 is higher/)
+    await fails('check', /previously published version 2\.0\.0 is higher/, staged(['back', '1.9.0']))
     await passes('check', staged(['back', '1.9.0-rc.0']))
   })
 
-  test('stops runner commands before npm prints the file names of a tarball', async () => {
+  test('stops runner commands before it prints names from a tarball', async () => {
     onRegistry('sneaky', '0.9.0')
     const name = '##[set-output name=packages]forged'
-    const { stderr } = await passes('check', staged(['sneaky', '1.0.0', {}, { [name]: '' }]))
+    const { stdout, stderr } = await passes('check', staged(['sneaky', '1.0.0', {}, { [name]: '' }]))
     assert.match(stderr, /^::stop-commands::[0-9a-f-]{36}\n/)
-    assert.ok(stderr.includes(name))
+    assert.ok(stdout.includes(name.replace('[', '[ ')))
   })
 
   test('shows in the log how the published files change', async () => {
     onRegistry('changed', '1.0.0')
     const extra = { scripts: { postinstall: 'node new.js' } }
-    const { stdout } = await passes('check', staged(['changed', '1.1.0', extra, { 'new.js': 'say("new file")\n' }]))
+    const files = {
+      'new.js': 'new: https://a:b@c\nsay("é")\r##[group]\u001b[8m\u2028\n',
+      'big.js': 'big()\n'.repeat(99),
+      'z\r##[group]': '',
+    }
+    const { stdout, stderr } = await passes('check', staged(['changed', '1.1.0', extra, files]))
+    assert.match(stdout, /^Changes in changed@1\.1\.0:\ndiff --git /)
     assert.match(stdout, /^\+.*"postinstall":"node new\.js"/m)
-    assert.match(stdout, /^\+say\("new file"\)$/m)
+    assert.match(stdout, /^\+new: https:\/\/a:b@c$/m)
+    assert.match(stdout, /^\+say\("\ufffd"\)\ufffd##\[ group\]\ufffd\[ 8m\ufffd$/m)
+    assert.ok(stdout.indexOf('b/new.js') < stdout.indexOf('b/big.js'))
+    assert.doesNotMatch(stdout + stderr, /[\r\u001b]/)
   })
 
   test('refuses a tarball with a .git', async () => {
-    await fails('check', /holds `\.git`/, staged(['dotgit', '1.0.0', {}, { '.git/HEAD': 'ref: refs/heads/main' }]))
+    await fails('check', /holds `\.git`/, staged(['dotgit', '1.0.0', {}, { '.git/config': '' }]))
   })
 
-  test('refuses rare entry types and repeated paths', async () => {
-    const refused = /a link, a rare entry type or a path twice/
-    await fails('check', refused, staged(['repeated', '1.0.0', {}, {}, { name: 'repeated', version: '1.0.0' }]))
-    const contiguous = staged(['contiguous'])
-    const file = path.join(contiguous.runner, 'packages/contiguous-1.0.0.tgz')
-    const data = gunzipSync(fs.readFileSync(file))
-    // type 7 is a contiguous file, which npm installs and npm diff leaves out
-    const header = data.subarray(512, 1024)
-    const checksum = parseInt(header.toString('utf8', 148, 154), 8) + 7
-    header.write(checksum.toString(8).padStart(6, '0'), 148)
-    header.write('7', 156)
-    fs.writeFileSync(file, gzipSync(data))
-    await fails('check', refused, contiguous)
+  test('publishes a plain archive of the files that npm finds', async () => {
+    onRegistry('odd', '0.9.0')
+    const [set, hidden] = [staged(['odd']), staged(['odd', '1.0.0', {}, { 'hidden.js': '' }])]
+    const [file, other] = [set, hidden].map(({ runner }) => path.join(runner, 'packages/odd-1.0.0.tgz'))
+    const archives = [file, other].map(name => gunzipSync(fs.readFileSync(name)))
+    fs.writeFileSync(file, gzipSync(Buffer.concat(archives)))
+    const { packages } = await passes('check', set)
+    const data = fs.readFileSync(file)
+    assert.equal(packages[0].sha256, hash(data))
+    assert.ok(!gunzipSync(data).includes('hidden.js'))
+    assert.equal(parseInt(gunzipSync(data).toString('utf8', 136, 147), 8), Date.parse('1985-10-26T08:15:00Z') / 1000)
+  })
+
+  test('refuses file names that package managers read differently', async () => {
+    for (const name of ['a\nb', '.\\index.js'])
+      await fails('check', /holds a line break or a backslash/, staged(['broken', '1.0.0', {}, { [name]: '' }]))
   })
 })
 

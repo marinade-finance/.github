@@ -15,6 +15,7 @@ const npmRequire = createRequire(`${globalModules}/npm/`)
 const semver = npmRequire('semver')
 const pacote = npmRequire('pacote')
 const tar = npmRequire('tar')
+const npmDiff = npmRequire('libnpmdiff')
 
 const output = packages => fs.appendFileSync(env.GITHUB_OUTPUT, `packages=${JSON.stringify(packages)}\n`)
 
@@ -68,6 +69,14 @@ async function unpack(p) {
   const dir = fs.mkdtempSync(path.join(env.RUNNER_TEMP, 'unpacked-'))
   await pacote.extract(tarball(p), dir)
   return dir
+}
+
+// package managers can find other files than npm in a crafted archive
+function repack(p, dir, files) {
+  const mtime = new Date('1985-10-26T08:15:00Z')
+  const options = { file: tarball(p), cwd: dir, prefix: 'package', gzip: true, portable: true, mtime, sync: true }
+  const names = files.map(name => `./${name}`)
+  tar.c(options, names)
 }
 
 function workspacePackages() {
@@ -131,7 +140,7 @@ function manifestProblems(manifest, latest, privateNames) {
 
 // anyone with write access can move a tag or create a release, nobody can rewrite the history of the branch
 function diffLink(previous) {
-  const args = ['log', '--first-parent', '--format=%H', `-S"version": "${previous}"`, '--', '*package.json']
+  const args = ['log', '--first-parent', '--format=%H', `-G"version"\\s*:\\s*"${previous}"`, '--', '*package.json']
   const since = execFileSync('git', args, { encoding: 'utf8' }).trim().split('\n').at(-1)
   if (since) return `${repoUrl}/compare/${since}...${env.GITHUB_SHA}`
 }
@@ -169,6 +178,14 @@ function build(packages) {
   for (const p of packages) run('pnpm', ['pack', '--pack-destination', tarballDir], p.dir)
 }
 
+async function logChanges(p) {
+  const diff = await npmDiff([`${p.name}@${p.previous}`, tarball(p)], { registry })
+  // GitHub's log view hides lines behind `[group]` and the text in front of `[icon]`
+  const text = diff.replace(/[^\t\n -~]/g, '\ufffd').replaceAll('[', '[ ')
+  const smallestFirst = text.split(/^(?=diff --git )/m).sort((a, b) => a.length - b.length)
+  console.log(`Changes in ${id(p)}:\n${smallestFirst.join('')}`)
+}
+
 async function check(packages) {
   const checked = []
   const rows = []
@@ -195,14 +212,12 @@ async function check(packages) {
       refuse(`the tarball lacks ${missing.join(', ')}; fix package.json (main, types, bin, files) or the build`)
     }
     const files = fs.readdirSync(dir, { recursive: true }).filter(isFile)
-    const types = []
-    tar.t({ file, sync: true, strict: true, onReadEntry: ({ type }) => type === 'Directory' || types.push(type) })
-    // npm, npm diff and pnpm read links, rare entry types and repeated paths differently
-    if (types.length !== files.length || types.some(type => type !== 'File')) {
-      refuse('the tarball holds a link, a rare entry type or a path twice')
+    if (files.some(name => /[\n\\]/.test(name))) {
+      refuse('a file name in the tarball holds a line break or a backslash, which package managers read differently')
     }
-    run('npm', [...publishArgs(p), '--dry-run'])
-    run('npm', ['diff', `--diff=${p.name}@${p.previous}`, `--diff=${file}`])
+    repack(p, dir, files)
+    execFileSync('npm', [...publishArgs(p), '--dry-run', '--loglevel=error'])
+    await logChanges(p)
     const sha256 = digest(file, 'sha256', 'hex')
     checked.push({ ...p, sha256 })
     const size = `${p.previousFiles ?? '?'} → ${files.length} files, ${(fs.statSync(file).size / 1024).toFixed(1)} kB`
@@ -215,7 +230,7 @@ async function check(packages) {
     [
       `### To publish from commit \`${env.GITHUB_SHA}\``,
       '',
-      '| package | latest → new | dist-tag | tarball | sha256 | changes |',
+      '| package | latest → new | dist-tag | tarball | sha256 | source changes |',
       '|---|---|---|---|---|---|',
       ...rows,
       '',
@@ -337,7 +352,7 @@ async function release(packages) {
   if (problems.length) throw new Error(problems.join('\n\n'))
 }
 
-// npm prints file names from the tarballs, and the runner would execute a command hidden in one
+// the diff prints names and contents from the tarballs, and the runner would execute a command hidden in them
 console.error(`::stop-commands::${randomUUID()}`)
 try {
   const commands = { plan, build, check, publish, release }

@@ -34,7 +34,10 @@ const saved = (can_admins_bypass, reviewers) => ({
 })
 const core = { type: 'Team', reviewer: { id: 7 } }
 const rules = 'GET repos/Org/Repo/rules/branches/main'
-const review = require_last_push_approval => ({ type: 'pull_request', parameters: { require_last_push_approval } })
+const review = (require_last_push_approval, required_reviewers = [{ minimum_approvals: 1 }]) => ({
+  type: 'pull_request',
+  parameters: { require_last_push_approval, required_reviewers },
+})
 const github = {
   'GET repos/org/repo': { full_name: 'Org/Repo', default_branch: 'main' },
   'GET orgs/Org/teams/core': { id: 7 },
@@ -92,11 +95,18 @@ test('an npm without permission flags stops before any other call', () => {
   assert.deepEqual(r.calls, ['npm trust github --help'])
 })
 
-test('a branch that needs no approval of the last push stops before any change', () => {
-  for (const branchRules of [[review(false)], [{ type: 'deletion' }]]) {
-    const r = run({ answers: { [rules]: [branchRules] } })
+test('a branch that needs no team approval of the last push stops before any change', () => {
+  const answer = branchRules => ({ answers: { [rules]: [branchRules] } })
+  const rulesets = [
+    [review(false)],
+    [review(true, [])],
+    [review(true, [{ minimum_approvals: 0 }])],
+    [{ type: 'deletion' }],
+  ]
+  for (const options of [...rulesets.map(answer), { fail: 'rules/branches' }]) {
+    const r = run(options)
     assert.equal(r.status, 1)
-    assert.match(r.stderr, /Branch main of Org\/Repo needs no approval of the last push: add it to the review ruleset/)
+    assert.match(r.stderr, /Cannot see that main of Org\/Repo needs a team's approval of the last push: add it to the/)
     assert.match(r.calls.at(-1), /rules\/branches\/main/)
   }
 })

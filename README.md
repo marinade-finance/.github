@@ -379,7 +379,11 @@ What protects a release:
 
 ### Caller: `.github/workflows/release.yml`
 
-npm's trusted publisher is bound to this file name. Pin the workflow to a commit of this repository's `main`; changes to it arrive only with a new pin. GitHub also runs commits that exist only in a fork or an unmerged branch, so before you approve a new pin check that `https://github.com/marinade-finance/.github/compare/main...<sha>` shows nothing to compare: then the commit is on `main`.
+npm's trusted publisher is bound to this file name. Pin the workflow to a commit of this repository's `main`; changes to it arrive only with a new pin. GitHub also runs commits that exist only in a fork or an unmerged branch, and a tag can look like a commit. So before you approve a new pin, check that this prints `true`, which means that the pin is the newest commit of `main`:
+
+```sh
+gh api repos/marinade-finance/.github/commits/main --jq '.sha == "<sha>"'
+```
 
 ```yaml
 name: Release
@@ -416,14 +420,14 @@ jobs:
    scripts/npm-release-setup.sh [--dry-run] marinade-finance/<repo> <team> <package>...
    ```
 
-   It checks that the default branch needs a review, creates the `npm` environment (the team as required reviewer, self-approval allowed, default branch only, no bypass for admins), disallows publish tokens, adds the trusted publisher to each package, and lists who else can publish. Revoke every other trusted publisher it lists, because npm accepts a publish from it without this approval.
+   It checks that the default branch needs the approval of a team, creates the `npm` environment (the team as required reviewer, self-approval allowed, default branch only, no bypass for admins), disallows publish tokens, adds the trusted publisher to each package, and lists who else can publish. Revoke every other trusted publisher it lists, because npm accepts a publish from it without this approval.
 
 npm expires a trusted publisher that has not published within 2 days, but `npm trust list` still shows it. So pass only the packages of the next release, and run it for the others right before theirs. To set up an expired publisher again, revoke it first: `npm trust revoke <package> --id <id>`.
 
 ### Releasing
 
 1. Merge a version bump of every package you changed and every package that should ship the change: `workspace:*` pins the exact version, and a released package uses the others as they are on npm. Every public workspace package whose version is not on npm gets released; with none, the run ends after `plan`.
-2. Open the run. The summary under `check` shows what will be published, with a link to the source changes since the version on npm. Its log shows the changes in the published files. Trust only the summary of a `check` that passed. Repository code can write the other summaries and the annotations.
+2. Open the run. The summary under `check` shows what will be published, with a link to the source changes since `main` first held the version on npm. Read its log too: it shows the changes in the published files, also those that only the build made. Trust only the summary of a `check` that passed. Repository code can write the other summaries and the annotations.
 3. Approve the `npm` environment. One approval publishes all listed packages, dependencies first, then creates a GitHub release `v<version>` per version. npm scans every new version before it serves it, so each package takes a few minutes.
 
 Only the newest commit of `main` gets published. If something was merged while the run waited, approving it publishes nothing and the newer run asks again. To stop a run that already publishes, cancel it. A waiting run holds back later ones, and only the last one queued stays, re-runs included, so reject a run you will not release.
@@ -437,8 +441,8 @@ A dispatch from another branch is a dry run that stops after `check`.
 ### Limits
 
 - Trust rests on GitHub and the repository admins: the approval is a GitHub click or an API call with a reviewer's token, not a hardware signature, and npm does not look at the branch. If an admin deletes the `npm` environment or its rules, anyone with write access can publish from any branch.
-- One person can be enough for a release: a member of the team that reviews pull requests can approve and merge one that a bot changed last, then approve `npm`. Requiring two approvals on `main` prevents that.
-- The build runs the repository's dependencies, and a compromised one can change the published files. The source changes do not show that, only the log of `check` does.
+- One person can be enough for a release: a member of the team that reviews pull requests can approve and merge one that a bot changed last, then approve `npm`. Requiring two approvals of that team on `main` prevents that.
+- A compromised build dependency can change the published files, and only the log of `check` shows it. It can hide in a change of a minified file, or in a file with a binary extension such as `.dat`, of which the log shows only the name.
 - Anyone listed by `npm access list collaborators <package>` can still publish by hand with npm 2FA, and owners and admins of the npm organization can add themselves.
 - Anyone with write access can replace the files of a GitHub release; only the copies on npm are fixed.
 - npm generates provenance only for public packages of public repositories. Private repositories release without it.
