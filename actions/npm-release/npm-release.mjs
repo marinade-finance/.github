@@ -1,25 +1,17 @@
 import { execFileSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import fs from 'node:fs'
+import { createRequire } from 'node:module'
 import path from 'node:path'
-import { pathToFileURL } from 'node:url'
-import { gunzipSync } from 'node:zlib'
+import { setTimeout as sleep } from 'node:timers/promises'
 
 const env = process.env
-const registry = () => (env.NPM_RELEASE_REGISTRY || 'https://registry.npmjs.org').replace(/\/$/, '')
-const NAME = /^(@[a-z0-9~-][a-z0-9._~-]*\/)?[a-z0-9~-][a-z0-9._~-]*$/
-const VERSION = /^\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?$/
-
-export const distTag = version => (version.includes('-') ? 'next' : 'latest')
-export const tarballName = ({ name, version }) => `${name.replace('@', '').replace('/', '-')}-${version}.tgz`
-export const publishArgs = (file, version) => [
-  'publish',
-  file,
-  '--registry',
-  registry(),
-  // no --tag for stable versions: npm then refuses to move `latest` backwards
-  ...(distTag(version) === 'next' ? ['--tag', 'next'] : []),
-]
+const registry = (env.NPM_RELEASE_REGISTRY || 'https://registry.npmjs.org').replace(/\/$/, '')
+const globalModules = execFileSync('npm', ['root', '--global'], { encoding: 'utf8' }).trim()
+// npm's own libraries read versions and tarballs exactly as `npm publish` does
+const npmRequire = createRequire(`${globalModules}/npm/`)
+const semver = npmRequire('semver')
+const pacote = npmRequire('pacote')
 
 function output(name, value) {
   if (env.GITHUB_OUTPUT) fs.appendFileSync(env.GITHUB_OUTPUT, `${name}=${value}\n`)
@@ -30,225 +22,168 @@ function summary(text) {
   if (env.GITHUB_STEP_SUMMARY) fs.appendFileSync(env.GITHUB_STEP_SUMMARY, `${text}\n`)
 }
 
-async function packument(name) {
-  const res = await fetch(`${registry()}/${name.replace('/', '%2F')}`, {
-    headers: { accept: 'application/vnd.npm.install-v1+json' },
-  })
-  if (res.status === 404) return null
-  if (!res.ok) throw new Error(`registry answered ${res.status} for ${name}`)
+const run = (command, args, cwd) => execFileSync(command, args, { cwd, stdio: 'inherit' })
+const gh = (...args) => execFileSync('gh', args, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] })
+
+// jq runs inside gh: a commit comes with its whole diff, which can exceed execFileSync's buffer
+function lookup(route, jq) {
+  try {
+    return gh('api', `repos/${env.GITHUB_REPOSITORY}/${route}`, '--jq', jq).trim()
+  } catch (error) {
+    if (!/HTTP (404|422)/.test(error.stderr)) throw error
+  }
+}
+
+async function onNpm(name, versionOrTag) {
+  // npm's CDN does not cache this endpoint, but it keeps the full package document for 5 minutes
+  const res = await fetch(`${registry}/${name.replace('/', '%2F')}/${versionOrTag}`)
+  if (res.status === 404) return
+  if (!res.ok) throw new Error(`the registry answered ${res.status} for ${name}, re-run the failed jobs later`)
   return res.json()
 }
 
-function workspacePatterns(root) {
-  const file = path.join(root, 'pnpm-workspace.yaml')
-  if (!fs.existsSync(file)) return []
-  const lines = fs.readFileSync(file, 'utf8').split('\n')
-  const start = lines.findIndex(line => /^packages\s*:/.test(line))
-  if (start < 0) return []
-  const scalar = s => s.replace(/\s+#.*$/, '').trim().replace(/^(['"])(.*)\1$/, '$2')
-  const inline = scalar(lines[start].replace(/^packages\s*:/, ''))
-  let items = []
-  if (inline) {
-    items = inline.replace(/^\[|\]$/g, '').split(',')
-  } else {
-    for (const line of lines.slice(start + 1)) {
-      const item = line.match(/^\s*-\s+(.*)$/)
-      if (item) items.push(item[1])
-      else if (/^[^\s#]/.test(line)) break
-    }
-    if (!items.length) throw new Error('cannot read `packages` of pnpm-workspace.yaml')
+const distTag = version => (semver.prerelease(version) ? 'next' : 'latest')
+const tarballs = () => path.join(env.RUNNER_TEMP, 'packages')
+const tarballName = p => `${p.name.replace('@', '').replace('/', '-')}-${p.version}.tgz`
+const tarball = p => path.join(tarballs(), tarballName(p))
+const digest = (file, algorithm, encoding) => createHash(algorithm).update(fs.readFileSync(file)).digest(encoding)
+const publishArgs = p => [
+  'publish',
+  tarball(p),
+  '--registry',
+  registry,
+  // no --tag for stable versions: npm then refuses to move `latest` backwards
+  ...(distTag(p.version) === 'next' ? ['--tag', 'next'] : []),
+]
+
+function verified(p) {
+  const file = tarball(p)
+  if (digest(file, 'sha256', 'hex') !== p.sha256) {
+    throw new Error(`${path.basename(file)}: sha256 differs from the one of the check job, re-run all jobs`)
   }
-  return items.map(s => scalar(s).replace(/^(!?)\.\//, '$1').replace(/\/$/, '')).filter(Boolean)
+  return file
 }
 
-function workspacePackages(root) {
-  const patterns = workspacePatterns(root)
-  const include = patterns.filter(p => !p.startsWith('!'))
-  const exclude = patterns.filter(p => p.startsWith('!')).map(p => p.slice(1))
-  const matches = (dir, list) => list.some(p => path.matchesGlob(dir, p))
-  return execFileSync('git', ['ls-files', '-z', '--', 'package.json', '*/package.json'], { cwd: root, encoding: 'utf8' })
-    .split('\0')
-    .filter(Boolean)
-    .map(file => path.posix.dirname(file))
-    .filter(dir => dir === '.' || (matches(dir, include) && !matches(dir, exclude)))
-    .map(dir => ({ dir, manifest: JSON.parse(fs.readFileSync(path.join(root, dir, 'package.json'), 'utf8')) }))
-}
-
-function repositoryError(manifest, repo) {
-  const url = typeof manifest.repository === 'string' ? manifest.repository : manifest.repository?.url
-  const escaped = repo.replace(/[.]/g, '\\.')
-  if (new RegExp(`^(git\\+)?https://github\\.com/${escaped}(\\.git)?/?$`).test(url ?? '')) return null
-  return `repository.url is ${url ? `\`${url}\`` : 'missing'}; npm requires an exact match, use \`git+https://github.com/${repo}.git\``
+async function unpack(p) {
+  const dir = fs.mkdtempSync(path.join(env.RUNNER_TEMP, 'unpacked-'))
+  await pacote.extract(tarball(p), dir)
+  return dir
 }
 
 function inDependencyOrder(packages) {
   const byName = new Map(packages.map(p => [p.name, p]))
   const seen = new Set()
   const ordered = []
-  const visit = p => {
+  const visit = ({ dependencies, ...p }) => {
     if (seen.has(p.name)) return
     seen.add(p.name)
-    for (const dep of p.dependencies) if (byName.has(dep)) visit(byName.get(dep))
+    for (const dep of dependencies) if (byName.has(dep)) visit(byName.get(dep))
     ordered.push(p)
   }
   packages.forEach(visit)
-  return ordered.map(({ dependencies, ...p }) => p)
+  return ordered
 }
 
-function isLower(version, other) {
-  const core = v => v.split(/[-+]/)[0].split('.').map(Number)
-  const theirs = core(other)
-  const differs = core(version).map((part, i) => part - theirs[i]).find(d => d !== 0)
-  return differs < 0
-}
-
-async function tagExists(tag) {
-  const res = await fetch(`${env.GITHUB_API_URL}/repos/${env.GITHUB_REPOSITORY}/git/ref/tags/${tag}`, {
-    headers: env.GITHUB_TOKEN ? { authorization: `Bearer ${env.GITHUB_TOKEN}` } : {},
-  })
-  if (res.status === 404) return false
-  if (!res.ok) throw new Error(`GitHub API answered ${res.status} for tag ${tag}`)
-  return true
-}
-
-export async function plan(root) {
+async function plan() {
+  // without a workspace file --recursive would list every nested package.json, such as examples and fixtures
+  const recursive = fs.existsSync('pnpm-workspace.yaml') ? ['--recursive'] : []
+  // with engine-strict, pnpm refuses to list a repository that needs a newer Node than this job runs
+  const args = ['--config.engine-strict=false', 'ls', ...recursive, '--depth', '-1', '--json']
+  const listing = execFileSync('pnpm', args, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'inherit'] })
+  const workspace = JSON.parse(listing).map(entry => ({
+    dir: path.relative(process.cwd(), entry.path) || '.',
+    manifest: JSON.parse(fs.readFileSync(path.join(entry.path, 'package.json'), 'utf8')),
+  }))
+  const hidden = new Set(workspace.filter(p => p.manifest.private).map(p => p.manifest.name))
   const packages = []
-  const errors = []
-  const workspace = workspacePackages(root)
+  const problems = []
   for (const { dir, manifest } of workspace) {
     const { name, version } = manifest
-    if (manifest.private || !name || !version) continue
-    if (!NAME.test(name) || !VERSION.test(version)) {
-      errors.push(`${dir}: invalid name or version (${JSON.stringify(name)} ${JSON.stringify(version)})`)
-      continue
+    if (manifest.private || !name || !version || (await onNpm(name, version))) continue
+    const fail = problem => problems.push(`${name}@${version}: ${problem}`)
+    if (semver.valid(version) !== version) fail('npm would store it under another version, write it as plain semver')
+    const latest = await onNpm(name, 'latest')
+    if (!latest) {
+      fail(
+        'never published, and a trusted publisher needs an existing package; mark it `private`, or publish a ' +
+          'placeholder version 0.0.0 by hand, run scripts/npm-release-setup.sh and re-run this job',
+      )
     }
-    const published = await packument(name)
-    if (published?.versions?.[version]) continue
-    const fail = message => errors.push(`${name}@${version}: ${message}`)
-    if (!Object.keys(published?.versions ?? {}).length) {
-      fail('never published on npm and a trusted publisher needs an existing package; mark it `private` or publish it once by hand')
+    const { repository } = manifest
+    const url = typeof repository === 'string' ? repository : repository?.url
+    const expected = `https://github.com/${env.GITHUB_REPOSITORY}`
+    if (url?.replace(/^git\+/, '').replace(/(\.git)?\/?$/, '') !== expected) {
+      fail(
+        `repository.url is ${url ? `\`${url}\`` : 'missing'}; ` +
+          `npm requires an exact match, use \`git+${expected}.git\``,
+      )
     }
-    const repository = repositoryError(manifest, env.GITHUB_REPOSITORY)
-    if (repository) fail(repository)
     if (manifest.scripts?.prepublishOnly) {
-      fail('`prepublishOnly` does not run for `pnpm pack`; move it to `prepack` or the build-command input')
+      fail('`pnpm pack` does not run `prepublishOnly`, move it to `prepack` or the build-command input')
     }
-    const previous = published?.['dist-tags']?.latest
-    if (previous && distTag(version) === 'latest' && isLower(version, previous)) {
-      fail(`lower than ${previous}, the current \`latest\` on npm, which a stable release must not move backwards`)
+    const all = { ...manifest.dependencies, ...manifest.peerDependencies, ...manifest.optionalDependencies }
+    const dependencies = Object.keys(all)
+    for (const dep of dependencies.filter(dep => hidden.has(dep))) {
+      fail(`users could not install the private \`${dep}\`, publish it or drop the dependency`)
     }
-    packages.push({
-      name,
-      version,
-      dir,
-      previous,
-      compare:
-        previous && (await tagExists(`v${previous}`))
-          ? `${env.GITHUB_SERVER_URL}/${env.GITHUB_REPOSITORY}/compare/v${previous}...${env.GITHUB_SHA}`
-          : undefined,
-      dependencies: Object.keys({
-        ...manifest.dependencies,
-        ...manifest.peerDependencies,
-        ...manifest.optionalDependencies,
-      }),
-    })
+    const previous = latest?.version
+    // the tag can belong to another package of the repository, and the diff would then hide changes
+    const holdsIt = previous && `any(.assets[]; .name == "${tarballName({ name, version: previous })}")`
+    const released = previous && lookup(`releases/tags/v${previous}`, holdsIt) === 'true'
+    const range = `v${previous}...${env.GITHUB_SHA}`
+    const compare = released ? `${env.GITHUB_SERVER_URL}/${env.GITHUB_REPOSITORY}/compare/${range}` : undefined
+    packages.push({ name, version, dir, previous, previousFiles: latest?.dist.fileCount, compare, dependencies })
   }
-  const rootManifest = workspace.find(p => p.dir === '.')?.manifest
-  if (packages.length && !env.PNPM_VERSION && !rootManifest?.packageManager?.startsWith('pnpm@')) {
-    errors.push('set the pnpm-version input or `packageManager` in the root package.json')
-  }
-  if (errors.length) throw new Error(`cannot release:\n- ${errors.join('\n- ')}`)
-
-  // `pnpm -r` matches nothing when a pnpm-workspace.yaml lists no packages
-  const buildCommand =
-    env.BUILD_COMMAND ||
-    (workspace.some(p => p.dir !== '.') ? 'pnpm -r --if-present run build' : 'pnpm run --if-present build')
-  return { packages: inDependencyOrder(packages), buildCommand }
+  if (problems.length) throw new Error(`cannot release, fix these:\n- ${problems.join('\n- ')}`)
+  output('packages', JSON.stringify(inDependencyOrder(packages)))
+  summary(
+    packages.length
+      ? `To release: ${packages.map(p => `\`${p.name}@${p.version}\``).join(', ')}`
+      : 'Nothing to release: every public package version is on npm.',
+  )
 }
 
-export function pack(root, packages, outDir) {
-  fs.mkdirSync(outDir, { recursive: true })
-  for (const p of packages) {
-    execFileSync('pnpm', ['pack', '--pack-destination', path.resolve(outDir)], {
-      cwd: path.join(root, p.dir),
-      stdio: 'inherit',
-    })
-    if (!fs.existsSync(path.join(outDir, tarballName(p)))) throw new Error(`pnpm pack did not write ${tarballName(p)}`)
+function build(packages) {
+  if (env.BUILD_COMMAND) {
+    run('bash', ['-euo', 'pipefail', '-c', env.BUILD_COMMAND])
+  } else {
+    const filters = packages.flatMap(p => ['--filter', `${p.name}...`])
+    // without --include-workspace-root pnpm can skip the root package
+    run('pnpm', ['--include-workspace-root', ...filters, '--if-present', 'run', 'build'])
   }
+  for (const p of packages) run('pnpm', ['pack', '--pack-destination', tarballs()], p.dir)
 }
 
-// Strict on purpose: anything npm's tar reader could read differently from this one is refused.
-export function readTarball(buffer) {
-  const data = gunzipSync(buffer)
-  const files = new Map()
-  const seen = new Set()
-  const text = bytes => bytes.toString('utf8').replace(/\0.*$/s, '')
-  const bad = why => {
-    throw new Error(`refusing tarball: ${why}`)
-  }
-  let longName
-  for (let at = 0; at + 512 <= data.length; ) {
-    const header = data.subarray(at, at + 512)
-    if (header.every(byte => byte === 0)) {
-      if (!data.subarray(at).every(byte => byte === 0)) bad('data after the end marker')
-      break
-    }
-    const sum = header.reduce((total, byte, i) => total + (i >= 148 && i < 156 ? 32 : byte), 0)
-    if (parseInt(text(header.subarray(148, 156)), 8) !== sum) bad('header checksum')
-    const sizeField = text(header.subarray(124, 136)).trim()
-    if (!/^[0-7]+$/.test(sizeField)) bad('entry size')
-    const size = parseInt(sizeField, 8)
-    const body = data.subarray(at + 512, at + 512 + size)
-    if (body.length !== size) bad('truncated')
-    at += 512 + Math.ceil(size / 512) * 512
-    const type = String.fromCharCode(header[156])
-    if (type === 'x') {
-      const records = body.toString('utf8')
-      if (/^\d+ size=/m.test(records)) bad('pax size')
-      longName = records.match(/^\d+ path=(.*)$/m)?.[1] ?? longName
-      continue
-    }
-    if (type === 'L') {
-      longName = text(body)
-      continue
-    }
-    if (!['0', '\0', '5'].includes(type)) bad(`entry type ${type}`)
-    const prefix = text(header.subarray(345, 500))
-    let name = longName ?? (prefix ? `${prefix}/` : '') + text(header.subarray(0, 100))
-    longName = undefined
-    if (type === '5') name = name.replace(/\/$/, '')
-    const [top, ...rest] = name.split('/')
-    if (top !== 'package' || name.includes('\\') || rest.some(s => ['', '.', '..'].includes(s))) bad(`path ${name}`)
-    if (seen.has(name.toLowerCase())) bad(`duplicate ${name}`)
-    seen.add(name.toLowerCase())
-    if (type !== '5') files.set(rest.join('/'), body)
-  }
-  return files
-}
-
-export function inspect(dir, p) {
-  const file = path.join(dir, tarballName(p))
-  const buffer = fs.readFileSync(file)
-  const sha256 = createHash('sha256').update(buffer).digest('hex')
-  if (p.sha256 && sha256 !== p.sha256) throw new Error(`${tarballName(p)}: sha256 ${sha256}, expected ${p.sha256}`)
-  const files = readTarball(buffer)
-  const manifest = JSON.parse(files.get('package.json') ?? 'null')
-  if (manifest?.name !== p.name || manifest.version !== p.version) {
-    throw new Error(`${tarballName(p)} holds ${manifest?.name}@${manifest?.version}, expected ${p.name}@${p.version}`)
-  }
-  const overrides = Object.keys(manifest.publishConfig ?? {}).filter(key => key === 'tag' || key.endsWith('registry'))
-  if (overrides.length) throw new Error(`${p.name}: remove publishConfig.${overrides.join(', publishConfig.')}`)
-  return { file, sha256, files, size: buffer.length }
-}
-
-export function check(dir, packages) {
+async function check(packages) {
   const checked = []
   const rows = []
   for (const p of packages) {
-    const { sha256, files, size } = inspect(dir, p)
+    const file = tarball(p)
+    const manifest = await pacote.manifest(file, { fullMetadata: true, fullReadJson: true })
+    const refuse = problem => {
+      throw new Error(`${p.name}@${p.version}: ${problem}`)
+    }
+    if (manifest.name !== p.name || manifest.version !== p.version) {
+      refuse(`the tarball holds ${manifest.name}@${manifest.version}, fix the package.json that the build leaves`)
+    }
+    const overrides = Object.entries(manifest.publishConfig ?? {})
+      .filter(([key, value]) => key !== 'access' || value !== 'public')
+      .map(([key]) => `publishConfig.${key}`)
+    if ('tag' in manifest) overrides.push('tag')
+    if (overrides.length) refuse(`remove ${overrides.join(', ')} from package.json, it overrides how npm publishes`)
+    const dir = await unpack(p)
+    const isFile = name => fs.statSync(path.join(dir, name), { throwIfNoEntry: false })?.isFile()
+    const missing = [manifest.types, ...Object.values(manifest.bin ?? {})].filter(name => name && !isFile(name))
+    if (manifest.main && !isFile(manifest.main) && !isFile(`${manifest.main}.js`)) missing.push(manifest.main)
+    if (missing.length) refuse(`the tarball lacks ${missing.join(', ')}; fix the build or \`files\` in package.json`)
+    run('npm', [...publishArgs(p), '--dry-run'])
+    const sha256 = digest(file, 'sha256', 'hex')
     checked.push({ ...p, sha256 })
+    const files = fs.readdirSync(dir, { recursive: true, withFileTypes: true }).filter(entry => entry.isFile())
+    const size = `${p.previousFiles ?? '?'} → ${files.length} files, ${(fs.statSync(file).size / 1024).toFixed(1)} kB`
+    const changes = p.compare ? `[diff](${p.compare})` : '—'
     rows.push(
-      `| \`${p.name}\` | ${p.previous ?? '—'} → **${p.version}** | \`${distTag(p.version)}\` | ${files.size} files, ${(size / 1024).toFixed(1)} kB | \`${sha256}\` | ${p.compare ? `[diff](${p.compare})` : '—'} |`,
+      `| \`${p.name}\` | ${p.previous} → **${p.version}** | \`${distTag(p.version)}\` | ${size} | \`${sha256}\` | ${changes} |`,
     )
   }
   summary(
@@ -259,99 +194,118 @@ export function check(dir, packages) {
       '|---|---|---|---|---|---|',
       ...rows,
       '',
-      env.DRY_RUN === 'true'
-        ? '**Dry run:** not the default branch, nothing gets published.'
-        : 'Approving the `npm` environment publishes exactly these tarballs.',
+      'Approving the `npm` environment publishes exactly these tarballs.',
+      'If the branch has a newer commit by then, nothing is published and the newer run takes over.',
+      'A run from any branch but the default one ends here.',
     ].join('\n'),
   )
-  return checked
+  output('packages', JSON.stringify(checked))
 }
 
-export async function publish(dir, packages) {
-  // every tarball is checked before the first one is published
-  const tarballs = packages.map(p => ({ ...p, ...inspect(dir, p) }))
-  for (const p of tarballs) {
-    if ((await packument(p.name))?.versions?.[p.version]) {
-      summary(`\`${p.name}@${p.version}\` is already on npm, skipped`)
-      continue
+// npm shows a new version only after a malware scan, usually within minutes
+async function served(p) {
+  const deadline = Date.now() + 30 * 60_000
+  for (let pause = 1; Date.now() < deadline; pause = Math.min(pause * 2, 15)) {
+    const found = await onNpm(p.name, p.version).catch(() => undefined)
+    if (found) return found
+    await sleep(pause * 1000)
+  }
+  const id = `${p.name}@${p.version}`
+  throw new Error(
+    `npm accepted ${id} but does not serve it yet; re-run the failed jobs once \`npm view ${id}\` shows it; ` +
+      'if it never does, bump the version',
+  )
+}
+
+async function publish(packages) {
+  // every tarball is verified before the first one is published
+  packages.forEach(verified)
+  // GitHub silently recreates a deleted environment without its reviewers
+  const byNpm = 'any(.[]; .state == "approved" and any(.environments[]; .name == "npm"))'
+  if (lookup(`actions/runs/${env.GITHUB_RUN_ID}/approvals`, byNpm) !== 'true') {
+    throw new Error(
+      'nobody approved this run at the `npm` environment; ' +
+        'set its reviewers with scripts/npm-release-setup.sh, then re-run the failed jobs',
+    )
+  }
+  const onRegistry = await Promise.all(packages.map(p => onNpm(p.name, p.version)))
+  const missing = packages.filter((p, i) => !onRegistry[i])
+  if (missing.length && lookup(`commits/${env.GITHUB_REF}`, '.sha') !== env.GITHUB_SHA) {
+    throw new Error(
+      `${env.GITHUB_REF_NAME} has a newer commit; ` +
+        'approve the run of that commit, or dispatch the workflow on the branch if there is none',
+    )
+  }
+  const done = []
+  for (const p of packages) {
+    if (missing.includes(p)) run('npm', publishArgs(p))
+    const { dist } = await served(p)
+    if (dist.integrity !== `sha512-${digest(tarball(p), 'sha512', 'base64')}`) {
+      throw new Error(`npm holds another build of ${p.name}@${p.version}, bump the version`)
     }
-    execFileSync('npm', publishArgs(path.resolve(p.file), p.version), { stdio: 'inherit' })
-    summary(`Published \`${p.name}@${p.version}\` (\`${distTag(p.version)}\`)`)
+    summary(`\`${p.name}@${p.version}\` is on npm`)
+    done.push(p)
+    output('packages', JSON.stringify(done))
   }
 }
 
-function gh(...args) {
-  return execFileSync('gh', args, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] })
-}
-
-function ghFinds(...args) {
-  try {
-    gh(...args)
-    return true
-  } catch (error) {
-    if (/HTTP 404|release not found/.test(error.stderr)) return false
-    throw error
+async function releaseFiles(packages) {
+  const files = packages.map(verified)
+  if (!env.RELEASE_ASSETS) return files
+  for (const p of packages) {
+    const dir = await unpack(p)
+    const assets = fs
+      .globSync(env.RELEASE_ASSETS, { cwd: dir })
+      .map(name => path.join(dir, name))
+      .filter(file => fs.statSync(file).isFile())
+    if (!assets.length) console.log(`::warning::release-assets matches nothing in ${p.name}`)
+    files.push(...assets)
   }
+  return files
 }
 
-export function release(dir, packages, pattern, assetDir) {
+async function release(packages) {
+  const problems = []
   for (const version of new Set(packages.map(p => p.version))) {
     const tag = `v${version}`
-    if (ghFinds('api', `repos/${env.GITHUB_REPOSITORY}/git/ref/tags/${tag}`) || ghFinds('release', 'view', tag)) {
-      console.log(`::warning::${tag} already exists, no GitHub release created`)
+    const files = await releaseFiles(packages.filter(p => p.version === version))
+    if (lookup(`releases/tags/${tag}`, '.id')) {
+      gh('release', 'upload', tag, ...files, '--clobber')
+      summary(`Added files to GitHub release \`${tag}\``)
       continue
     }
-    const out = path.join(assetDir, tag)
-    fs.mkdirSync(out, { recursive: true })
-    const assets = []
-    for (const p of packages.filter(p => p.version === version)) {
-      const { file, files } = inspect(dir, p)
-      assets.push(file)
-      if (!pattern) continue
-      const found = [...files].filter(([name]) => path.matchesGlob(name, pattern))
-      if (!found.length) console.log(`::warning::release-assets matches nothing in ${p.name}`)
-      for (const [name, body] of found) {
-        let target = path.join(out, path.basename(name))
-        if (fs.existsSync(target)) target = path.join(out, `${path.basename(file, '.tgz')}-${path.basename(name)}`)
-        fs.writeFileSync(target, body)
-        assets.push(target)
-      }
+    const commit = lookup(`commits/refs/tags/${tag}`, '.sha')
+    if (commit && commit !== env.GITHUB_SHA) {
+      problems.push(
+        `${tag} is already a tag of ${commit}, so this build of ${env.GITHUB_SHA} got no GitHub release; ` +
+          'if the tag is wrong, move it and re-run the failed job',
+      )
+      continue
     }
+    const target = commit ? ['--verify-tag'] : ['--target', env.GITHUB_SHA]
     const prerelease = distTag(version) === 'next' ? ['--prerelease'] : []
-    gh('release', 'create', tag, ...assets, '--target', env.GITHUB_SHA, '--title', tag, '--generate-notes', ...prerelease)
-    summary(`Created GitHub release \`${tag}\``)
+    try {
+      gh('release', 'create', tag, ...files, '--title', tag, '--generate-notes', ...target, ...prerelease)
+      summary(`Created GitHub release \`${tag}\``)
+    } catch (error) {
+      problems.push(
+        `${error.stderr}\nGitHub refuses to create a tag when a workflow file changed on the branch since that commit; ` +
+          `then push it yourself with \`git push origin ${env.GITHUB_SHA}:refs/tags/${tag}\` and re-run the failed job`,
+      )
+    }
   }
+  if (problems.length) throw new Error(problems.join('\n'))
 }
 
-async function main(command) {
-  const root = process.cwd()
+try {
+  const commands = { plan, build, check, publish, release }
+  const command = process.argv[2]
   const packages = JSON.parse(env.PACKAGES || '[]')
-  if (command === 'plan') {
-    const result = await plan(root)
-    output('packages', JSON.stringify(result.packages))
-    output('count', result.packages.length)
-    output('build-command', result.buildCommand)
-    summary(
-      result.packages.length
-        ? `To release: ${result.packages.map(p => `\`${p.name}@${p.version}\``).join(', ')}`
-        : 'Nothing to release: every public package version is on npm.',
-    )
-  } else if (command === 'pack') {
-    pack(root, packages, env.PACKAGES_DIR)
-  } else if (command === 'check') {
-    output('packages', JSON.stringify(check(env.PACKAGES_DIR, packages)))
-  } else if (command === 'publish') {
-    await publish(env.PACKAGES_DIR, packages)
-  } else if (command === 'release') {
-    release(env.PACKAGES_DIR, packages, env.RELEASE_ASSETS, fs.mkdtempSync(path.join(env.RUNNER_TEMP, 'assets-')))
-  } else {
-    throw new Error(`unknown command: ${command}`)
-  }
-}
-
-if (import.meta.url === pathToFileURL(process.argv[1] ?? '').href) {
-  main(process.argv[2]).catch(error => {
-    console.error(error.stderr ? `${error.message}\n${error.stderr}` : error.message)
-    process.exitCode = 1
-  })
+  // an empty list would turn a broken hand-over between jobs into a green one
+  if (command !== 'plan' && !packages.length)
+    throw new Error(`PACKAGES is missing or empty, ${command} has nothing to do`)
+  await commands[command](packages)
+} catch (error) {
+  console.error(error.message)
+  process.exitCode = 1
 }

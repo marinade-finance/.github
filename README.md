@@ -377,7 +377,7 @@ What protects a release:
 - the `npm` environment accepts only the default branch and waits for a required reviewer;
 - npm accepts a publish only from this repository's `release.yml` running in that environment.
 
-The approval is a GitHub click, not a hardware signature; a later stage adds a YubiKey-signed tag verified in the publish job. npm does no second check of its own, so trust rests on GitHub and the org admins.
+The approval is a GitHub click, not a hardware signature; a later stage adds a YubiKey-signed tag verified in the publish job.
 
 ### Caller: `.github/workflows/release.yml`
 
@@ -394,7 +394,8 @@ on:
 jobs:
   release:
     uses: marinade-finance/.github/.github/workflows/npm-release.yml@<sha>
-    permissions:
+    permissions: # all three, otherwise the run does not start
+      actions: read
       contents: write
       id-token: write
     with:
@@ -404,37 +405,44 @@ jobs:
 | Input | Default | Purpose |
 | --- | --- | --- |
 | `node-version` | `24` | Node.js of the build |
-| `pnpm-version` | from `packageManager` | pnpm of the build |
-| `build-command` | `build` script of every workspace package (of the root without a workspace) | Run after `pnpm install --frozen-lockfile`, before `pnpm pack`. It gets no secrets |
+| `pnpm-version` | from `packageManager` | pnpm |
+| `build-command` | `build` script of the released packages and the workspace packages they depend on | Run after `pnpm install --frozen-lockfile`, before `pnpm pack`. It gets no secrets |
 | `release-assets` | — | Glob of files inside the tarballs to attach to the GitHub release, e.g. `dist/*.min.js` |
 
-### Setup, once per repository
+### Setup, right before the first release of a package
 
-A repository admin with npm >= 11.15, `npm login` and `gh auth login` runs, right before the first release:
+A repository admin who can also publish the packages on npm (with 2FA) runs this from a clone of this repository, with npm >= 11.15, `npm login` and `gh auth login`:
 
 ```sh
 scripts/npm-release-setup.sh --dry-run marinade-finance/<repo> marinade-finance/<team> <package>...
 scripts/npm-release-setup.sh marinade-finance/<repo> marinade-finance/<team> <package>...
 ```
 
-It creates the `npm` environment (reviewers: the team or user given, who needs access to the repository; default branch only), adds the trusted publisher to each package, disallows publish tokens and lists the package owners. Then do the manual step it prints: untick *Allow administrators to bypass configured protection rules*. npm expires a trusted publisher that has not published within 2 days.
+It creates the `npm` environment (the team as required reviewer, default branch only, no bypass for admins), disallows publish tokens, adds the trusted publisher to each package, and lists who else can publish.
 
-Each package needs `repository.url` set to `git+https://github.com/marinade-finance/<repo>.git`, no `prepublishOnly` script (use `prepack`), and at least one version already on npm. Mark packages that are not published `private`.
+npm expires a trusted publisher that has not published within 2 days, but `npm trust list` still shows it as if it worked. So pass only the packages of the next release, and run it for the others right before theirs. Revoke an expired publisher before running it again: `npm trust revoke <package> --id <id>`.
+
+Each package needs `repository.url` set to `git+https://github.com/marinade-finance/<repo>.git`, no `prepublishOnly` script (use `prepack`), and a version already on npm: publish a new package once by hand as `0.0.0`. Mark packages that are not published `private`; a released package cannot depend on them.
 
 ### Releasing
 
-1. Merge a version bump. Every public workspace package whose version is not on npm gets released; with none, the run ends after `plan`.
-2. Open the run. The `check` job's summary lists the commit and, per package, the old and new version, dist-tag, tarball size, sha256 and a diff link.
-3. Approve the `npm` environment. One approval publishes all listed packages, dependencies first, then creates a GitHub release `v<version>` per version. After a partial failure, re-run the failed jobs: versions already on npm are skipped.
+1. Merge a version bump of every package you changed: a released package uses the others as they are on npm. Every public workspace package whose version is not on npm gets released; with none, the run ends after `plan`.
+2. Open the run. The summary under `check` lists the commit and, per package, the old and new version, dist-tag, file count, size, sha256, and a diff link if the GitHub release of the old version holds the package's tarball.
+3. Approve the `npm` environment. One approval publishes all listed packages, dependencies first, then creates a GitHub release `v<version>` per version. npm scans every new version before it serves it, so each package takes a few minutes.
 
-Prereleases get the dist-tag `next`; a stable version lower than the current `latest` fails in `plan`, so backports are not released this way. A run waiting for approval holds back later ones, of which only the newest stays queued and plans again once the waiting run is approved or rejected, so reject a run you will not release.
+Only the newest commit of `main` gets published. If something was merged while the run waited, approving it publishes nothing and the newer run asks again. A waiting run holds back later ones, and only the last one queued stays, so reject a run you will not release.
+
+After a partial failure approve the run of the newest commit, if there is one: it publishes the rest. Otherwise use *Re-run failed jobs*, not *Re-run all jobs*. It asks for approval again and skips finished packages. If npm answers `E409` with `previously staged version`, it already has that version: wait until `npm view <package>@<version>` shows it, then re-run.
+
+Prereleases get the dist-tag `next`. A stable version lower than one on npm fails in `check`, so backports are not released this way.
 
 A dispatch from another branch is a dry run that stops after `check`.
 
 ### Limits
 
-- Anyone listed by `npm owner ls` can still publish by hand with npm 2FA.
-- npm generates provenance only for public packages of public repositories.
+- Trust rests on GitHub and the repository admins: npm does no check of its own and does not look at the branch. If an admin deletes the `npm` environment or its rules, anyone with write access can publish from any branch.
+- Anyone listed by `npm access list collaborators <package>` can still publish by hand with npm 2FA.
+- npm generates provenance only for public packages of public repositories. Private repositories release without it.
 - A `.github` or action change reaches a repository only when it bumps the pinned SHA.
 
 ## Other workflows
