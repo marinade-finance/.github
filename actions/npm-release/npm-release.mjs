@@ -66,7 +66,7 @@ function verifyDigest(p) {
 }
 
 async function unpack(p) {
-  const dir = fs.mkdtempSync(path.join(env.RUNNER_TEMP, 'unpacked-'))
+  const dir = path.join(env.RUNNER_TEMP, id(p), 'package')
   await pacote.extract(tarball(p), dir)
   return dir
 }
@@ -74,9 +74,8 @@ async function unpack(p) {
 // package managers can find other files than npm in a crafted archive
 function repack(p, dir, files) {
   const mtime = new Date('1985-10-26T08:15:00Z')
-  const options = { file: tarball(p), cwd: dir, prefix: 'package', gzip: true, portable: true, mtime, sync: true }
-  const names = files.map(name => `./${name}`)
-  tar.c(options, names)
+  const names = files.map(name => `package/${name}`)
+  tar.c({ file: tarball(p), cwd: path.dirname(dir), gzip: true, portable: true, mtime, sync: true }, names)
 }
 
 function workspacePackages() {
@@ -140,7 +139,8 @@ function manifestProblems(manifest, latest, privateNames) {
 
 // anyone with write access can move a tag or create a release, nobody can rewrite the history of the branch
 function diffLink(previous) {
-  const args = ['log', '--first-parent', '--format=%H', `-G"version"\\s*:\\s*"${previous}"`, '--', '*package.json']
+  const version = `-S"version"\\s*:\\s*"${previous}"`
+  const args = ['log', '--first-parent', '--format=%H', '--pickaxe-regex', version, '--', '*package.json']
   const since = execFileSync('git', args, { encoding: 'utf8' }).trim().split('\n').at(-1)
   if (since) return `${repoUrl}/compare/${since}...${env.GITHUB_SHA}`
 }
@@ -180,10 +180,14 @@ function build(packages) {
 
 async function logChanges(p) {
   const diff = await npmDiff([`${p.name}@${p.previous}`, tarball(p)], { registry })
-  // GitHub's log view hides lines behind `[group]` and the text in front of `[icon]`
-  const text = diff.replace(/[^\t\n -~]/g, '\ufffd').replaceAll('[', '[ ')
+  // GitHub's log view hides lines behind `[group]` and the text in front of `[icon]`, and draws a long line as several
+  const text = diff
+    .replace(/[^\n -~]/g, '\ufffd')
+    .replaceAll('[', '[ ')
+    .replace(/.{100}(?=.)/g, '$&\n... ')
   const smallestFirst = text.split(/^(?=diff --git )/m).sort((a, b) => a.length - b.length)
-  console.log(`Changes in ${id(p)}:\n${smallestFirst.join('')}`)
+  const legend = '`...` continues a line, `[ ` stands for `[`, \ufffd for anything but printable ASCII'
+  console.log(`Changes in ${id(p)} (${legend}):\n${smallestFirst.join('\n')}`)
 }
 
 async function check(packages) {
@@ -191,10 +195,17 @@ async function check(packages) {
   const rows = []
   for (const p of packages) {
     const file = tarball(p)
-    const manifest = await pacote.manifest(file, { fullMetadata: true, fullReadJson: true })
     const refuse = problem => {
       throw new Error(`${id(p)}: ${problem}`)
     }
+    const dir = await unpack(p)
+    const isFile = name => fs.statSync(path.join(dir, name), { throwIfNoEntry: false })?.isFile()
+    const files = fs.readdirSync(dir, { recursive: true }).filter(isFile)
+    const odd = files.find(name => /[^\w@./-]/.test(name))
+    if (odd)
+      refuse(`rename \`${odd}\`: package managers can read a name with more than letters, digits and _@./- differently`)
+    repack(p, dir, files)
+    const manifest = await pacote.manifest(file, { fullMetadata: true, fullReadJson: true })
     if (manifest.name !== p.name || manifest.version !== p.version) {
       refuse(`the tarball holds ${id(manifest)}, fix the package.json that the build leaves`)
     }
@@ -203,19 +214,12 @@ async function check(packages) {
       .map(([key]) => `publishConfig.${key}`)
     if ('tag' in manifest) overrides.push('tag')
     if (overrides.length) refuse(`remove ${overrides.join(', ')} from package.json, it overrides how npm publishes`)
-    const dir = await unpack(p)
     if (fs.existsSync(path.join(dir, '.git'))) refuse('the tarball holds `.git`, drop it from `files` in package.json')
-    const isFile = name => fs.statSync(path.join(dir, name), { throwIfNoEntry: false })?.isFile()
     const missing = [manifest.types, ...Object.values(manifest.bin ?? {})].filter(name => name && !isFile(name))
     if (manifest.main && !isFile(manifest.main) && !isFile(`${manifest.main}.js`)) missing.push(manifest.main)
     if (missing.length) {
       refuse(`the tarball lacks ${missing.join(', ')}; fix package.json (main, types, bin, files) or the build`)
     }
-    const files = fs.readdirSync(dir, { recursive: true }).filter(isFile)
-    if (files.some(name => /[\n\\]/.test(name))) {
-      refuse('a file name in the tarball holds a line break or a backslash, which package managers read differently')
-    }
-    repack(p, dir, files)
     execFileSync('npm', [...publishArgs(p), '--dry-run', '--loglevel=error'])
     await logChanges(p)
     const sha256 = digest(file, 'sha256', 'hex')

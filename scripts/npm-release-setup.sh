@@ -17,10 +17,11 @@ $dry || [[ $(npm trust github --help) == *--allow-publish* ]] || die "Need npm >
 # npm compares the repository name case-sensitively
 info=$(gh api "repos/$repo" --jq '"\(.full_name) \(.default_branch)"') || die "Check $repo and gh auth login."
 repo=${info% *} branch=${info#* }
-team_review='any(.[].parameters; .require_last_push_approval and any(.required_reviewers[]?; .minimum_approvals > 0))'
-[[ $(gh api "repos/$repo/rules/branches/$branch" --jq "$team_review") == true ]] ||
-  die "Cannot see that $branch of $repo needs a team's approval of the last push:" \
-    "add it to the review ruleset and run again."
+review='any(.[].parameters; .dismiss_stale_reviews_on_push and .require_last_push_approval and'
+review+=' any(.required_reviewers[]?; .minimum_approvals > 0 and .file_patterns == ["*"]))'
+[[ $(gh api "repos/$repo/rules/branches/$branch" --jq "$review") == true ]] ||
+  die "Cannot see that $branch of $repo needs a team's approval for all files (*) and an approval of the last push," \
+    "and that a push dismisses stale approvals: set all three in the review ruleset and run again."
 team=orgs/${repo%/*}/teams/$reviewer
 id=$(gh api "$team" --jq .id) || die "Cannot find $team: check the team's name and that your gh login can see it."
 

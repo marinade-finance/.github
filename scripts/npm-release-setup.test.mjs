@@ -34,14 +34,20 @@ const saved = (can_admins_bypass, reviewers) => ({
 })
 const core = { type: 'Team', reviewer: { id: 7 } }
 const rules = 'GET repos/Org/Repo/rules/branches/main'
-const review = (require_last_push_approval, required_reviewers = [{ minimum_approvals: 1 }]) => ({
+const team = { minimum_approvals: 1, file_patterns: ['*'] }
+const review = (changes = {}) => ({
   type: 'pull_request',
-  parameters: { require_last_push_approval, required_reviewers },
+  parameters: {
+    dismiss_stale_reviews_on_push: true,
+    require_last_push_approval: true,
+    required_reviewers: [team],
+    ...changes,
+  },
 })
 const github = {
   'GET repos/org/repo': { full_name: 'Org/Repo', default_branch: 'main' },
   'GET orgs/Org/teams/core': { id: 7 },
-  [rules]: [[{ type: 'deletion' }, review(true)]],
+  [rules]: [[{ type: 'deletion' }, review()]],
   [`PUT ${environment}`]: saved(false, [core]),
   [`GET ${policies}`]: { branch_policies: [] },
 }
@@ -95,18 +101,23 @@ test('an npm without permission flags stops before any other call', () => {
   assert.deepEqual(r.calls, ['npm trust github --help'])
 })
 
-test('a branch that needs no team approval of the last push stops before any change', () => {
+test('a branch with a weaker review rule stops before any change', () => {
   const answer = branchRules => ({ answers: { [rules]: [branchRules] } })
   const rulesets = [
-    [review(false)],
-    [review(true, [])],
-    [review(true, [{ minimum_approvals: 0 }])],
+    [review({ dismiss_stale_reviews_on_push: false })],
+    [review({ require_last_push_approval: false })],
+    [review({ required_reviewers: [] })],
+    [review({ required_reviewers: [{ ...team, minimum_approvals: 0 }] })],
+    [review({ required_reviewers: [{ ...team, file_patterns: ['.github/**'] }] })],
     [{ type: 'deletion' }],
   ]
   for (const options of [...rulesets.map(answer), { fail: 'rules/branches' }]) {
     const r = run(options)
     assert.equal(r.status, 1)
-    assert.match(r.stderr, /Cannot see that main of Org\/Repo needs a team's approval of the last push: add it to the/)
+    assert.match(
+      r.stderr,
+      /main of Org\/Repo needs a team's approval for all files.*dismisses stale approvals: set all/,
+    )
     assert.match(r.calls.at(-1), /rules\/branches\/main/)
   }
 })

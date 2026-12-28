@@ -184,7 +184,12 @@ describe('plan', () => {
     onRegistry('@org/linked', '1.0.0')
     const file = 'p/linked/package.json'
     const json = (version, space) => JSON.stringify(manifest('@org/linked', { version }), null, space)
-    const cwd = history({ 'pnpm-workspace.yaml': workspace, 'package-lock.json': json('1.0.0', 2), [file]: json('0.9.0', 2) })
+    const cwd = history({
+      '.gitattributes': '*.json -diff\n',
+      'pnpm-workspace.yaml': workspace,
+      'package-lock.json': json('1.0.0', 2),
+      [file]: json('0.9.0', 2),
+    })
     const bump = (version, space) => {
       fs.writeFileSync(path.join(cwd, file), json(version, space))
       commit(cwd)
@@ -331,14 +336,16 @@ const oldTarball = fs.readFileSync(path.join(staged(['old']).runner, 'packages/o
 describe('check', () => {
   test('passes the digests on and shows what will be published', async () => {
     onRegistry('@org/ok', '1.0.0')
-    const extra = { main: './lib/index', types: 'lib/index.d.ts', bin: './cli.js', publishConfig: { access: 'public' } }
-    const files = { 'lib/index.js': '', 'lib/index.d.ts': '', 'cli.js': '' }
+    const extra = {
+      main: './lib/index',
+      types: 'lib/@types/my-index_2.d.ts',
+      bin: './cli.js',
+      publishConfig: { access: 'public' },
+    }
+    const files = { 'lib/index.js': '', 'lib/@types/my-index_2.d.ts': '', 'cli.js': '' }
     const set = staged(['@org/ok', '1.1.0', extra, files], ['@org/ok', '1.2.0-rc.0'])
     const [stable, next] = set.packages
-    const packages = [
-      { ...stable, sha256: undefined, previousFiles: 3, compare: 'https://x/diff' },
-      { ...next, sha256: undefined },
-    ]
+    const packages = [{ ...stable, previousFiles: 3, compare: 'https://x/diff' }, next]
     const result = await passes('check', { ...set, packages })
     const sha256 = p => hash(fs.readFileSync(path.join(set.runner, 'packages', `org-ok-${p.version}.tgz`)))
     assert.deepEqual(
@@ -390,28 +397,24 @@ describe('check', () => {
     await passes('check', staged(['back', '1.9.0-rc.0']))
   })
 
-  test('stops runner commands before it prints names from a tarball', async () => {
-    onRegistry('sneaky', '0.9.0')
-    const name = '##[set-output name=packages]forged'
-    const { stdout, stderr } = await passes('check', staged(['sneaky', '1.0.0', {}, { [name]: '' }]))
-    assert.match(stderr, /^::stop-commands::[0-9a-f-]{36}\n/)
-    assert.ok(stdout.includes(name.replace('[', '[ ')))
-  })
-
-  test('shows in the log how the published files change', async () => {
+  test('stops runner commands and shows in the log how the published files change', async () => {
     onRegistry('changed', '1.0.0')
     const extra = { scripts: { postinstall: 'node new.js' } }
     const files = {
       'new.js': 'new: https://a:b@c\nsay("é")\r##[group]\u001b[8m\u2028\n',
       'big.js': 'big()\n'.repeat(99),
-      'z\r##[group]': '',
+      'long.js': `${'x'.repeat(100)}\tend()\n`,
+      'z.js': '',
     }
     const { stdout, stderr } = await passes('check', staged(['changed', '1.1.0', extra, files]))
-    assert.match(stdout, /^Changes in changed@1\.1\.0:\ndiff --git /)
+    assert.match(stderr, /^::stop-commands::[0-9a-f-]{36}\n/)
+    assert.match(stdout, /^Changes in changed@1\.1\.0 \(.+\):\ndiff --git /)
     assert.match(stdout, /^\+.*"postinstall":"node new\.js"/m)
     assert.match(stdout, /^\+new: https:\/\/a:b@c$/m)
     assert.match(stdout, /^\+say\("\ufffd"\)\ufffd##\[ group\]\ufffd\[ 8m\ufffd$/m)
-    assert.ok(stdout.indexOf('b/new.js') < stdout.indexOf('b/big.js'))
+    assert.match(stdout, /^\+x{99}\n\.\.\. x\ufffdend\(\)$/m)
+    assert.match(stdout, /^diff --git a\/new\.js [\s\S]*^diff --git a\/big\.js /m)
+    assert.doesNotMatch(stdout, /.diff --git /)
     assert.doesNotMatch(stdout + stderr, /[\r\u001b]/)
   })
 
@@ -421,20 +424,20 @@ describe('check', () => {
 
   test('publishes a plain archive of the files that npm finds', async () => {
     onRegistry('odd', '0.9.0')
-    const [set, hidden] = [staged(['odd']), staged(['odd', '1.0.0', {}, { 'hidden.js': '' }])]
-    const [file, other] = [set, hidden].map(({ runner }) => path.join(runner, 'packages/odd-1.0.0.tgz'))
-    const archives = [file, other].map(name => gunzipSync(fs.readFileSync(name)))
-    fs.writeFileSync(file, gzipSync(Buffer.concat(archives)))
-    const { packages } = await passes('check', set)
-    const data = fs.readFileSync(file)
-    assert.equal(packages[0].sha256, hash(data))
-    assert.ok(!gunzipSync(data).includes('hidden.js'))
-    assert.equal(parseInt(gunzipSync(data).toString('utf8', 136, 147), 8), Date.parse('1985-10-26T08:15:00Z') / 1000)
+    const set = staged(['odd'])
+    const file = path.join(set.runner, 'packages/odd-1.0.0.tgz')
+    fs.appendFileSync(file, gzipSync('hidden'))
+    await passes('check', set)
+    assert.ok(!gunzipSync(fs.readFileSync(file)).includes('hidden'))
+    assert.match(execFileSync('tar', ['-tvzf', file], { encoding: 'utf8' }), / 1985.* package\/package\.json\n$/)
   })
 
   test('refuses file names that package managers read differently', async () => {
-    for (const name of ['a\nb', '.\\index.js'])
-      await fails('check', /holds a line break or a backslash/, staged(['broken', '1.0.0', {}, { [name]: '' }]))
+    for (const name of ['a\nb', '.\\index.js', 'lib/z:index.js', 'index.js*']) {
+      const set = staged(['broken', '1.0.0', {}, { [name]: '' }])
+      const { summary } = await fails('check', /package managers can read a name with more than letters/, set)
+      assert.ok(summary.includes(`rename \`${name}\``), summary)
+    }
   })
 })
 
