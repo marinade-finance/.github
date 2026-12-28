@@ -3,15 +3,11 @@ name: npm release (reusable)
 # See README "npm releases". The trusted publisher on npm is bound to the caller's release.yml + environment npm.
 
 permissions: {}
+cache-mode: none # the build runs dependencies, which could plant files in the caches of other workflows
 
 on:
   workflow_call:
     inputs:
-      node-version:
-        description: Node.js the packages are built with.
-        required: false
-        default: "24"
-        type: string
       pnpm-version:
         description: pnpm version. Leave empty when package.json has `packageManager`.
         required: false
@@ -45,6 +41,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          fetch-depth: 0 # the diff link comes from the history
           persist-credentials: false
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
@@ -56,8 +53,6 @@ jobs:
         id: plan
         with:
           command: plan
-        env:
-          GH_TOKEN: ${{ github.token }}
 
   build:
     needs: plan
@@ -72,7 +67,7 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
-          node-version: ${{ inputs.node-version }}
+          node-version: "24"
       - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
         with:
           version: ${{ inputs.pnpm-version }}
@@ -91,8 +86,7 @@ jobs:
           overwrite: true
           retention-days: 30
 
-  # A separate job that runs no repository code, so the build cannot forge its summary or the digests handed to publish.
-  # Only the summary under "check" counts.
+  # runs no repository code, so the build cannot forge the summary or the digests that publish gets
   check:
     needs: [plan, build]
     runs-on: ubuntu-24.04

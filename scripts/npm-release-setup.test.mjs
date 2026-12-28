@@ -9,61 +9,55 @@ const script = new URL('./npm-release-setup.sh', import.meta.url).pathname
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'npm-release-setup-'))
 after(() => fs.rmSync(tmp, { recursive: true, force: true }))
 
-// gh and npm in one file: records the call, keeps the GitHub state, filters answers with jq as `gh --jq` does
+// gh and npm in one file: logs the call, a request body on the next line, and answers for GitHub from $GITHUB
 const stub = `#!${process.execPath}
 const fs = require('fs')
-const tool = require('path').basename(process.argv[1])
 const args = process.argv.slice(2)
-const state = JSON.parse(fs.readFileSync(process.env.STATE))
-state.calls.push([tool, ...args].join(' '))
-const save = () => fs.writeFileSync(process.env.STATE, JSON.stringify(state))
-const fail = () => { save(); process.exit(1) }
-const option = name => args.includes(name) ? args[args.indexOf(name) + 1] : undefined
-const answer = json => process.stdout.write(option('--jq')
-  ? require('child_process').execFileSync('jq', ['-r', option('--jq')], { input: JSON.stringify(json) })
-  : JSON.stringify(json))
-if (tool === 'npm') {
-  if (args[0] === '--version') console.log('11.19.1')
-  else if (args.join(' ').includes(state.failNpm)) fail()
-} else {
-  const method = option('-X') || (args.includes('-f') ? 'POST' : 'GET')
-  const url = args.find(arg => /^(repos|orgs|users)\\//.test(arg)).split('?')[0]
-  const policies = 'repos/Org/Repo/environments/npm/deployment-branch-policies'
-  if (url.toLowerCase() === 'repos/org/repo') answer({ full_name: 'Org/Repo', default_branch: 'main' })
-  else if (url === 'orgs/Org/teams/core') answer({ id: 7 })
-  else if (method === 'PUT' && url === 'repos/Org/Repo/environments/npm') {
-    state.put = JSON.parse(fs.readFileSync(0))
-    const reviewers = state.dropReviewer ? [] : state.put.reviewers.map(r => ({ type: r.type, reviewer: { id: r.id } }))
-    const rules = reviewers.length ? [{ type: 'required_reviewers', reviewers }] : []
-    answer({
-      can_admins_bypass: state.keepBypass || state.put.can_admins_bypass,
-      protection_rules: [{ type: 'branch_policy' }, ...rules],
-    })
-  } else if (method === 'GET' && url === policies && !state.failList) {
-    const size = args.includes('--paginate') ? state.policies.length : 2
-    for (let i = 0; i === 0 || i < size; i += 2) answer({ branch_policies: state.policies.slice(i, i + 2) })
-  } else if (method === 'POST' && url === policies) {
-    state.policies.push({ id: 99, name: option('-f').slice('name='.length), type: args.at(-1).slice('type='.length) })
-    answer({})
-  } else if (method === 'DELETE' && url.startsWith(policies + '/')) {
-    state.policies = state.policies.filter(p => p.id !== Number(url.split('/').at(-1)))
-    console.log('empty answer that gh would page')
-  } else fail()
-}
-save()
+const call = [require('path').basename(process.argv[1]), ...args].join(' ')
+fs.appendFileSync(process.env.LOG, call + '\\n' + (args.includes('--input') ? fs.readFileSync(0) : ''))
+if (call.includes(process.env.FAIL)) process.exit(1)
+if (call.startsWith('npm ')) return args.includes('--help') && console.log('--allow-publish')
+const option = (name, otherwise) => args.includes(name) ? args[args.indexOf(name) + 1] : otherwise
+const route = args.find(arg => /^(repos|orgs)\\//.test(arg))
+const pages = [JSON.parse(process.env.GITHUB)[option('-X', 'GET') + ' ' + route] ?? 'an answer to discard'].flat()
+for (const page of args.includes('--paginate') ? pages : pages.slice(0, 1))
+  process.stdout.write(require('child_process').execFileSync('jq', ['-r', option('--jq', '.')], { input: JSON.stringify(page) }))
 `
+for (const name of ['gh', 'npm']) fs.writeFileSync(path.join(tmp, name), stub, { mode: 0o755 })
+fs.writeFileSync(path.join(tmp, 'sleep'), '#!/bin/sh\n', { mode: 0o755 })
 
-function run(initial = {}, args = ['org/repo', 'Org/core', '@org/a', '@org/b']) {
-  const dir = fs.mkdtempSync(path.join(tmp, 'run-'))
-  for (const name of ['gh', 'npm']) fs.writeFileSync(path.join(dir, name), stub, { mode: 0o755 })
-  fs.writeFileSync(path.join(dir, 'sleep'), '#!/bin/sh\n', { mode: 0o755 })
-  const file = path.join(dir, 'state.json')
-  fs.writeFileSync(file, JSON.stringify({ calls: [], policies: [], ...initial }))
-  const env = { PATH: `${dir}:/usr/local/bin:/usr/bin:/bin`, STATE: file }
+const environment = 'repos/Org/Repo/environments/npm'
+const policies = `${environment}/deployment-branch-policies`
+const saved = (can_admins_bypass, reviewers) => ({
+  can_admins_bypass,
+  protection_rules: [{ type: 'branch_policy' }, { type: 'required_reviewers', reviewers }],
+})
+const core = { type: 'Team', reviewer: { id: 7 } }
+const rules = 'GET repos/Org/Repo/rules/branches/main'
+const review = require_last_push_approval => ({ type: 'pull_request', parameters: { require_last_push_approval } })
+const github = {
+  'GET repos/org/repo': { full_name: 'Org/Repo', default_branch: 'main' },
+  'GET orgs/Org/teams/core': { id: 7 },
+  [rules]: [[{ type: 'deletion' }, review(true)]],
+  [`PUT ${environment}`]: saved(false, [core]),
+  [`GET ${policies}`]: { branch_policies: [] },
+}
+
+function run({ args = ['org/repo', 'core', '@org/a', '@org/b'], answers = {}, fail = 'nothing' } = {}) {
+  const LOG = path.join(fs.mkdtempSync(path.join(tmp, 'run-')), 'calls')
+  fs.writeFileSync(LOG, '')
+  const env = { PATH: `${tmp}:/usr/local/bin:/usr/bin:/bin`, LOG, FAIL: fail }
+  env.GITHUB = JSON.stringify({ ...github, ...answers })
   const result = spawnSync('bash', [script, ...args], { env, encoding: 'utf8' })
-  const state = JSON.parse(fs.readFileSync(file))
-  const npm = state.calls.filter(call => call.startsWith('npm ') && call !== 'npm --version')
-  return { ...result, ...state, npm }
+  const calls = fs.readFileSync(LOG, 'utf8').split('\n').filter(Boolean)
+  const matching = pattern => calls.filter(call => pattern.test(call))
+  return {
+    ...result,
+    calls,
+    npm: matching(/^npm .* @org/),
+    changes: matching(/-X (POST|DELETE)/),
+    body: matching(/^{/)[0],
+  }
 }
 
 const npmCalls = name => [
@@ -72,66 +66,77 @@ const npmCalls = name => [
   `npm trust list ${name}`,
   `npm access list collaborators ${name}`,
 ]
-const only = policies => policies.map(p => `${p.type} ${p.name}`)
 
 test('a clean run sets up the environment and every package', () => {
   const r = run()
   assert.equal(r.status, 0, r.stderr)
-  assert.deepEqual(r.put, {
+  assert.deepEqual(JSON.parse(r.body), {
     can_admins_bypass: false,
     prevent_self_review: false,
     reviewers: [{ type: 'Team', id: 7 }],
     deployment_branch_policy: { protected_branches: false, custom_branch_policies: true },
   })
-  assert.deepEqual(only(r.policies), ['branch main'])
-  assert.ok(!r.calls.some(call => call.includes('DELETE')))
+  assert.deepEqual(r.changes, [`gh api -X POST ${policies} -f name=main -f type=branch`])
   assert.deepEqual(r.npm, [...npmCalls('@org/a'), ...npmCalls('@org/b')])
   assert.match(r.stdout, /expires a publisher that has not published within 2 days/)
   for (const name of ['@org/a', '@org/b']) {
-    const revoke =
-      'Revoke every publisher but Org/Repo, release.yml, environment npm: ' + `npm trust revoke ${name} --id <id>`
+    const revoke = `Revoke every publisher but Org/Repo, release.yml, environment npm: npm trust revoke ${name} --id <id>`
     assert.ok(r.stdout.includes(revoke), r.stdout)
   }
 })
 
-test('a team without organization stops before any call', () => {
-  const r = run({}, ['org/repo', 'core', '@org/a'])
+test('an npm without permission flags stops before any other call', () => {
+  const r = run({ fail: 'trust github --help' })
   assert.equal(r.status, 1)
-  assert.match(r.stderr, /org\/team/)
-  assert.deepEqual(r.calls, [])
+  assert.match(r.stderr, /Need npm >= 11\.15\.0/)
+  assert.deepEqual(r.calls, ['npm trust github --help'])
 })
 
-test('a team dropped by GitHub stops before npm and prints the grant command', () => {
-  const r = run({ dropReviewer: true })
+test('a branch that needs no approval of the last push stops before any change', () => {
+  for (const branchRules of [[review(false)], [{ type: 'deletion' }]]) {
+    const r = run({ answers: { [rules]: [branchRules] } })
+    assert.equal(r.status, 1)
+    assert.match(r.stderr, /Branch main of Org\/Repo needs no approval of the last push: add it to the review ruleset/)
+    assert.match(r.calls.at(-1), /rules\/branches\/main/)
+  }
+})
+
+function stopsBeforeNpm(options, advice) {
+  const r = run(options)
   assert.equal(r.status, 1)
+  assert.match(r.stderr, advice)
   assert.deepEqual(r.npm, [])
-  assert.match(r.stderr, /gh api -X PUT orgs\/Org\/teams\/core\/repos\/Org\/Repo -f permission=pull/)
+}
+
+test('a team dropped by GitHub stops before npm and prints the grant command', () => {
+  const answers = { [`PUT ${environment}`]: saved(false, []) }
+  stopsBeforeNpm({ answers }, /gh api -X PUT orgs\/Org\/teams\/core\/repos\/Org\/Repo -f permission=pull/)
 })
 
 test('administrator bypass left on stops before npm', () => {
-  const r = run({ keepBypass: true })
-  assert.equal(r.status, 1)
-  assert.deepEqual(r.npm, [])
-  assert.match(r.stderr, /can_admins_bypass=true/)
-  assert.doesNotMatch(r.stderr, /permission=pull/)
+  const answers = { [`PUT ${environment}`]: saved(true, [core]) }
+  stopsBeforeNpm({ answers }, /Admins can bypass .*turn that off and run again: \S+\/settings\/environments/)
 })
 
 test('a failing policy list stops before npm', () => {
-  const r = run({ failList: true })
-  assert.equal(r.status, 1)
-  assert.deepEqual(r.npm, [])
+  stopsBeforeNpm({ fail: policies }, /Cannot list the branch policies/)
 })
 
 test('foreign policies on every page are deleted and the right one is kept', () => {
-  const names = ['branch dev', 'tag main', 'branch release/*', 'tag v*', 'branch main', 'branch mai']
-  const r = run({ policies: names.map((n, id) => ({ id, type: n.split(' ')[0], name: n.split(' ')[1] })) })
+  const page = (...rules) => ({ branch_policies: rules.map(([id, type, name]) => ({ id, type, name })) })
+  const first = page([1, 'branch', 'dev'], [2, 'tag', 'main'], [3, 'branch', 'release/*'])
+  const second = page([4, 'tag', 'v*'], [5, 'branch', 'main'], [6, 'branch', 'mai'])
+  const r = run({ answers: { [`GET ${policies}`]: [first, second] } })
   assert.equal(r.status, 0, r.stderr)
-  assert.deepEqual(r.policies, [{ id: 4, type: 'branch', name: 'main' }])
-  assert.doesNotMatch(r.stdout, /gh would page/)
+  assert.deepEqual(
+    r.changes,
+    [1, 2, 3, 4, 6].map(id => `gh api -X DELETE ${policies}/${id}`),
+  )
+  assert.doesNotMatch(r.stdout, /an answer to discard/)
 })
 
 test('a failing npm command does not stop the rest and is named at the end', () => {
-  const r = run({ failNpm: 'trust github @org/a' })
+  const r = run({ fail: 'trust github @org/a' })
   assert.equal(r.status, 1)
   assert.deepEqual(r.npm, [...npmCalls('@org/a'), ...npmCalls('@org/b')])
   const summary = r.stderr.split('These commands failed:')[1]
@@ -142,16 +147,20 @@ test('a failing npm command does not stop the rest and is named at the end', () 
 })
 
 test('a misplaced --dry-run is a usage error before any call', () => {
-  const r = run({}, ['org/repo', 'Org/core', '--dry-run', '@org/a'])
+  const r = run({ args: ['org/repo', 'core', '--dry-run', '@org/a'] })
   assert.equal(r.status, 2)
   assert.match(r.stderr, /^usage:/)
   assert.deepEqual(r.calls, [])
 })
 
 test('--dry-run looks up on GitHub and changes nothing', () => {
-  const r = run({}, ['--dry-run', 'org/repo', 'Org/core', '@org/a'])
+  const r = run({ args: ['--dry-run', 'org/repo', 'core', '@org/a'] })
   assert.equal(r.status, 0, r.stderr)
   const lookups = r.calls.map(call => call.split(' ').slice(0, 3).join(' '))
-  assert.deepEqual(lookups, ['gh api repos/org/repo', 'gh api orgs/Org/teams/core'])
+  assert.deepEqual(lookups, [
+    'gh api repos/org/repo',
+    'gh api repos/Org/Repo/rules/branches/main',
+    'gh api orgs/Org/teams/core',
+  ])
   assert.match(r.stdout, /npm trust github @org\/a .*--repo Org\/Repo/)
 })

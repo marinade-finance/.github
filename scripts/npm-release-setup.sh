@@ -2,7 +2,7 @@
 # Run by a repository admin who can also publish the packages on npm, right before the first release of each package.
 set -euo pipefail
 
-usage() { echo "usage: $0 [--dry-run] <owner/repo> <org/team> <package>..." >&2; exit 2; }
+usage() { echo "usage: $0 [--dry-run] <owner/repo> <team> <package>..." >&2; exit 2; }
 die() { echo "$*" >&2; exit 1; }
 
 dry=false
@@ -11,16 +11,16 @@ for arg in "$@"; do [[ $arg != -* ]] || usage; done
 [ $# -ge 3 ] || usage
 repo=$1 reviewer=$2
 shift 2
-[[ $reviewer == */* ]] || die "Reviewer $reviewer is not a team: give it as org/team."
 
-# `npm trust` with permission flags needs npm 11.15
-$dry || printf '11.15.0\n%s\n' "$(npm --version)" | sort -CV || die "Need npm >= 11.15.0: run npm install -g npm@11"
+$dry || [[ $(npm trust github --help) == *--allow-publish* ]] || die "Need npm >= 11.15.0: run npm install -g npm@11"
 
 # npm compares the repository name case-sensitively
 info=$(gh api "repos/$repo" --jq '"\(.full_name) \(.default_branch)"') || die "Check $repo and gh auth login."
 repo=${info% *} branch=${info#* }
-team=orgs/${reviewer%/*}/teams/${reviewer#*/}
-id=$(gh api "$team" --jq .id) || die "Cannot find team $reviewer: check its name and that your gh login can see it."
+[[ $(gh api "repos/$repo/rules/branches/$branch" --jq 'any(.[]; .parameters.require_last_push_approval)') == true ]] ||
+  die "Branch $branch of $repo needs no approval of the last push: add it to the review ruleset and run again."
+team=orgs/${repo%/*}/teams/$reviewer
+id=$(gh api "$team" --jq .id) || die "Cannot find $team: check the team's name and that your gh login can see it."
 
 environment=repos/$repo/environments/npm
 policies=$environment/deployment-branch-policies
@@ -31,16 +31,16 @@ if $dry; then
   echo "gh api -X DELETE $policies/<id>  # every policy except branch $branch"
   echo "gh api -X POST $policies -f name=$branch -f type=branch  # if missing"
 else
-  reviewers='[.protection_rules[] | select(.type == "required_reviewers") | .reviewers[] | "\(.type):\(.reviewer.id)"]'
   saved=$(gh api -X PUT "$environment" --input - <<<"$body" \
-    --jq '"can_admins_bypass=\(.can_admins_bypass) reviewers=\('"$reviewers"' | join(","))"') ||
+    --jq '"can_admins_bypass=\(.can_admins_bypass) reviewers=\([.protection_rules[].reviewers[]?.reviewer.id])"') ||
     die "Cannot save environment npm: check that you are an admin of $repo and run again."
-  if [ "$saved" != "can_admins_bypass=false reviewers=Team:$id" ]; then
-    echo "GitHub saved $saved, expected can_admins_bypass=false reviewers=Team:$id." >&2
-    [[ $saved == *"=Team:$id" ]] || echo "Grant read access: gh api -X PUT $team/repos/$repo -f permission=pull" >&2
-    die "Fix it and run again: https://github.com/$repo/settings/environments"
-  fi
-  list=$(gh api --paginate "$policies?per_page=100" --jq '.branch_policies[] | "\(.id) \(.type) \(.name)"') ||
+  [[ $saved == *"reviewers=[$id]" ]] ||
+    die "GitHub dropped reviewer $reviewer. Grant it read access and run again:" \
+      "gh api -X PUT $team/repos/$repo -f permission=pull"
+  [[ $saved == can_admins_bypass=false* ]] ||
+    die "Admins can bypass environment npm ($saved): turn that off and run again:" \
+      "https://github.com/$repo/settings/environments"
+  list=$(gh api --paginate "$policies" --jq '.branch_policies[] | "\(.id) \(.type) \(.name)"') ||
     die "Cannot list the branch policies of environment npm: run again."
   present=false
   while read -r key policy; do
@@ -54,7 +54,7 @@ fi
 failed=
 # npm output is not captured: npm may ask for a 2FA code
 step() {
-  if $dry; then printf '%q ' "$@"; echo
+  if $dry; then echo "$*"
   elif ! "$@"; then echo "FAILED: $*" >&2; failed+="  $*"$'\n'; fi
 }
 for package in "$@"; do
